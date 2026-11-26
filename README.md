@@ -25,7 +25,7 @@ The tool is read-only. It changes nothing in the tenant.
 | Mode | What it collects |
 |---|---|
 | `-Collect` | For the last 1 to 30 days: the Perception agents with their identities, risk indicators, owners, and sponsors; every session with who started it, its agents, tool, MCP, skill, and model calls; each tool call with its input; Graph requests and sign-ins by the agents; Conditional Access, directory, PIM, and Intune changes made by agents; agent setup and role changes from the audit log (up to 180 days); Perception API and MCP clients; and consumption per day and agent |
-| `-Session <id>` | One session: its record, inputs, agent runs, and output files; its timeline across observability records, tool runs, Graph requests, and sign-ins; the tools it used; and the policy changes agents made while it ran |
+| `-Session <id>` | One session: its record, inputs, agent runs, and output files; its timeline across observability records, tool runs, Graph requests, and sign-ins; the tools it used; the policy changes agents made while it ran; and with `-Transcript`, every agent message, tool request with its arguments, and tool output, with the session summary |
 | `-SignIn` | Signs in once with every permission the tool uses, for later runs to reuse |
 | `-Gui` | Opens the desktop console; `Start-Console.cmd` does this from the extracted folder |
 
@@ -39,7 +39,7 @@ Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downlo
 |---|---|---|
 | Home | Sessions and how many a person started, the people who ran agents, model and tool calls with failures, agents with active risk indicators, MCP and API clients, and changes made by agents, then the work per agent | Select a card to open the page behind it; choose the period at the top |
 | Sessions | Every session in the period: start, minutes, who started it, agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter by how it was started, export, open a session, or open it in Defender |
-| Session window | Summary (the session's numbers, and its record and agent runs when `Perception.Read.All` is consented), Timeline (every observability record, tool run with its input, Graph request and sign-in, filterable by source), Tools | Open in Defender, export the timeline, save the session's evidence pack |
+| Session window | Summary (the session's numbers, and its record and agent runs when `Perception.Read.All` is consented), Timeline (every observability record, tool run with its input, Graph request and sign-in, filterable by source), Tools, Transcript (every agent message, tool request with its arguments, and tool output, with the selected message in full below) | Open in Defender, export the timeline or transcript, filter the transcript by message type and hide usage markers, save the session's evidence pack (with the transcript once it has been loaded) |
 | Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
 
 Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
@@ -82,7 +82,9 @@ Delegated Microsoft Graph permissions, requested only for the sources a run need
 | `AuditLog.Read.All` | Entra sign-ins and directory audits |
 | `AuditLogsQuery.Read.All` | The Purview audit search |
 
-Each needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
+The session transcript comes from the Perception MCP server, which takes a token for a different resource: `Perception.Operate.All` on the Security Copilot API (`https://api.securitycopilot.microsoft.com`). The tool gets it with a second sign-in in the browser, through Microsoft Graph Command Line Tools or your own app registration (`-ClientId`). In the tenant it was tested in, this permission was granted without administrator approval; where a tenant's consent policy requires approval, the transcript is reported as not available and everything else still runs. The tool calls only the MCP server's read tools; starting or stopping a session is refused in the code.
+
+Each Graph permission needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
 
 The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender.
 
@@ -98,6 +100,7 @@ The signed-in user also needs: Defender hunting access; Perception access to the
 | `entra-identities.csv`, `entra-signins.csv`, `entra-directory-audits.csv` | Entra records for each agent |
 | `audit-setup-records.csv`, `audit-tool-runs.csv` | Purview audit records |
 | `consumption-agent-outcomes.csv` | Agent outcomes per day, priced with `-RateCard` |
+| `perception-transcript.csv`, `session-summary.md` | With `-Transcript`: every message of every agent run (time, agent, role, type, tool, content), and the session summary |
 
 Times are ISO 8601 UTC. Cells that start with `=`, `+`, `-`, or `@` are written with a leading apostrophe so they cannot run as formulas in Excel. To show a pack has not changed, compare each file's SHA-256 with the manifest.
 
@@ -120,6 +123,7 @@ The pack measures what drives it:
 | Graph beta `/servicePrincipals`, `/users` | Agent identities, agent users, owners, sponsors |
 | Graph beta `/auditLogs/signIns`, v1.0 `/auditLogs/directoryAudits` | Sign-ins and changes for each agent |
 | Graph `POST /v1.0/security/auditLog/queries` | Agent setup, trigger and role records, and optionally tool runs, up to 180 days |
+| Perception MCP server `https://perception.microsoft.com/mcp` | The session transcript (`list_agent_runs`, `get_agent_run_messages`) and summary (`get_session_summary`); read tools only |
 | GitHub `api.github.com` | Whether this copy is the latest, at most once a day |
 
 The queries in `queries/` are a copy of `queries/10-perception` in the Agent365-Hunting library, which the Perception auditing and logging guide documents. `tools/Sync-Queries.ps1 -Library <path> -Check` reports any difference.
@@ -140,13 +144,15 @@ The queries in `queries/` are a copy of `queries/10-perception` in the Agent365-
 | `-MaxSessions`, `-MaxSignInsPerAgent` | Collect | Caps (500 and 2000) |
 | `-RateCard <file>` | Collect | Price per agent outcome for an estimated cost |
 | `-NoOutputs` | Session | Do not save the session's output files |
+| `-Transcript` | Session | Add the transcript and summary from the Perception MCP server (a browser sign-in) |
 | `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
 | `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
 | `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
 
 ## Limitations
 
-- Not collected, because no API exposes them: the session chat, task steps, and approvals; prompt and response text; the Insights dashboards; changes to playbook automation rules and budgets; and calls to the Perception MCP server tools.
+- Not collected, because no API exposes them: the Insights dashboards; changes to playbook automation rules and budgets; and an audit record of calls to the Perception MCP server tools. Agent messages, tool arguments and outputs come only from the MCP transcript, not from any audit log.
+- The transcript reflects what the MCP server returns at collection time; it is not an immutable audit record. Collect it with the rest of the pack when a session matters.
 - The sessions API is in beta and delegated only.
 - Advanced Hunting keeps 30 days. Use `-AuditDays` with `-IncludeToolRunsFromAudit` for older tool runs, or extend table retention in Microsoft Sentinel.
 - Sessions older than 30 days get their session record and outputs, but no timeline.

@@ -366,3 +366,53 @@ Describe 'Console windows' {
         foreach ($u in 'Heading', 'SubHeading', 'Note', 'SummaryGrid', 'TimelineGrid', 'TimelineSearch', 'TimelineSource', 'TimelineCount', 'ToolsGrid', 'Defender', 'Pack', 'ExportTimeline') { $session | Should -Contain $u }
     }
 }
+
+Describe 'Perception MCP client' {
+    It 'reads a plain JSON answer' {
+        (ConvertFrom-McpPayload -Text '{"jsonrpc":"2.0","id":1,"result":{"ok":true}}' -Id 1).result.ok | Should -BeTrue
+    }
+    It 'reads the answer with its id from an event stream' {
+        $sse = "event: message`ndata: {`"jsonrpc`":`"2.0`",`"method`":`"notifications/progress`"}`n`nevent: message`ndata: {`"jsonrpc`":`"2.0`",`"id`":7,`"result`":{`"n`":3}}`n`n"
+        (ConvertFrom-McpPayload -Text $sse -Id 7).result.n | Should -Be 3
+    }
+    It 'refuses any tool that is not read-only, before calling the server' {
+        Mock Invoke-McpRequest { throw 'must not be called' }
+        { Invoke-McpTool -Name 'stop_session' -Arguments @{ sessionId = 'x' } } | Should -Throw '*not one this read-only tool calls*'
+        { Invoke-McpTool -Name 'start_session' } | Should -Throw '*not one this read-only tool calls*'
+        Should -Invoke Invoke-McpRequest -Times 0
+    }
+    It 'returns structured content, JSON text, or plain text, and raises tool errors' {
+        Mock Connect-PerceptionMcp { }
+        Mock Invoke-McpRequest { [pscustomobject]@{ content = @([pscustomobject]@{ type = 'text'; text = '{"value":[1,2]}' }) } }
+        (Invoke-McpTool -Name 'list_sessions').value | Should -Be @(1, 2)
+        Mock Invoke-McpRequest { [pscustomobject]@{ content = @([pscustomobject]@{ type = 'text'; text = '# Summary' }) } }
+        (Invoke-McpTool -Name 'get_session_summary').text | Should -Be '# Summary'
+        Mock Invoke-McpRequest { [pscustomobject]@{ isError = $true; content = @([pscustomobject]@{ type = 'text'; text = 'not found' }) } }
+        { Invoke-McpTool -Name 'get_session' } | Should -Throw '*not found*'
+    }
+    It 'follows continuation tokens' {
+        Mock Invoke-McpTool {
+            if ($Arguments.ContainsKey('continuationToken')) { [pscustomobject]@{ value = @('c') } }
+            else { [pscustomobject]@{ value = @('a', 'b'); continuationToken = 't1' } }
+        }
+        @(Get-McpPaged -Name 'list_sessions') | Should -Be @('a', 'b', 'c')
+    }
+    It 'lifts the tool name from tool calls and results, and writes times as UTC' {
+        $call = ConvertTo-TranscriptRow -Message ([pscustomobject]@{ timestamp = '2026-11-26T08:49:40.9559412+04:00'; role = 'tool'; type = 'toolRequest'; content = '[Tool Call] perception_context-RunAdvancedHunting(query=x)' }) -Agent 'Recon Agent' -RunId 'r1'
+        $call.Tool | Should -Be 'perception_context-RunAdvancedHunting'
+        $call.Timestamp | Should -Be '2026-11-26T04:49:40.955Z'
+        $result = ConvertTo-TranscriptRow -Message ([pscustomobject]@{ timestamp = '2026-11-26T04:50:00Z'; role = 'tool'; type = 'toolOutput'; content = '[Tool Result] view: 1. # Report' }) -Agent 'Recon Agent' -RunId 'r1'
+        $result.Tool | Should -Be 'view'
+        $plain = ConvertTo-TranscriptRow -Message ([pscustomobject]@{ timestamp = '2026-11-26T04:50:00Z'; role = 'agent'; type = 'agentMessage'; content = 'Looking at the incident' }) -Agent 'Recon Agent' -RunId 'r1'
+        $plain.Tool | Should -Be ''
+    }
+    It 'keeps structured message content as JSON' {
+        ConvertTo-MessageText ([pscustomobject]@{ a = 1 }) | Should -Be '{"a":1}'
+        ConvertTo-MessageText $null | Should -Be ''
+    }
+    It 'gives the session window its transcript controls' {
+        foreach ($u in 'LoadTranscript', 'ExportTranscript', 'TranscriptSearch', 'TranscriptType', 'HideUsage', 'TranscriptCount', 'MessageText', 'TranscriptGrid') {
+            $script:SessionXaml | Should -Match "x:Name=`"$u`""
+        }
+    }
+}

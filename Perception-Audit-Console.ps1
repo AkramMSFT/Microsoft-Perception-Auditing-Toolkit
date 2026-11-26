@@ -29,6 +29,11 @@
   outcomes source then adds an estimated cost per row. Take the prices from the Perception cost estimator or your agreement;
   the tool has none of its own, and the Cost & usage page in the Defender portal stays the record of actual spend.
 
+.PARAMETER Transcript
+  With -Session: add the session's transcript (every agent message, tool request with its arguments, tool output, and
+  permission request) and its summary, from the Perception MCP server. It opens a browser sign-in for the Security Copilot API
+  (Perception.Operate.All).
+
 .PARAMETER SignIn
   Sign in once with every permission the tool uses. Later runs reuse the saved sign-in.
 
@@ -109,6 +114,9 @@ param(
     [Parameter(ParameterSetName = 'Session')]
     [switch]$NoOutputs,
 
+    [Parameter(ParameterSetName = 'Session')]
+    [switch]$Transcript,
+
     [Parameter(ParameterSetName = 'Collect')]
     [Parameter(ParameterSetName = 'Session')]
     [string]$OutDir,
@@ -166,8 +174,8 @@ $script:SetupOperations = @(
 )
 # What no API exposes, written into every manifest so a pack never implies more than it holds.
 $script:NotCollected = @(
-    'Session chat, task steps, and approvals: in the Perception portal only. The Perception MCP server is planned as the source of session messages.',
-    'Prompt and response text: not in any audit record.',
+    'Session chat, task steps, and approvals: only through the Perception MCP server transcript (-Session -Transcript, or the Transcript tab in the console); the Perception portal shows them too.',
+    'Prompt and response text: in no audit record; the MCP transcript holds the agents'' messages, tool requests with arguments, and tool outputs.',
     'Insights dashboards (Agent activity, AI estate and risk, Cost and usage): portal only.',
     'Changes to playbook automation rules and budgets, and calls to the Perception MCP server tools: no audit record found.'
 )
@@ -1065,7 +1073,7 @@ function Invoke-Collect {
 }
 
 function Invoke-SessionCollect {
-    param([string]$SessionId)
+    param([string]$SessionId, [switch]$WithTranscript)
     $now = (Get-Date).ToUniversalTime()
     $started = Get-Date
     $request = "GET /beta/security/agenticSecurity/sessions/$SessionId, agentRuns, inputs, outputs"
@@ -1086,11 +1094,13 @@ function Invoke-SessionCollect {
 
     $window = if ($record) { Get-SessionWindow -SessionRecord $record -Runs $runs -Now $now } else { $null }
     if ($window -and $window.OlderThanHunting) {
+        if ($WithTranscript) { Write-TranscriptSources -SessionId $SessionId }
         foreach ($name in 'perception-sessions', 'perception-session-trail', 'perception-session-tools', 'perception-agent-policy-changes') {
             Write-Source -Source "Hunting: $name" -File '' -Rows @() -Started (Get-Date) -Request "runHuntingQuery $name.kql" -ErrorText 'The session started more than 30 days ago, beyond what Advanced Hunting keeps.' -Status 'skipped'
         }
         return
     }
+    if ($WithTranscript) { Write-TranscriptSources -SessionId $SessionId }
     $days = if ($window) { $window.Days } else { 30 }
     $null = Invoke-HuntingSource -Name 'perception-sessions' -Days $days -Parameters @{ sessionId = $SessionId }
     $trail = @(Invoke-HuntingSource -Name 'perception-session-trail' -Days 30 -Parameters @{ sessionId = $SessionId; window = "${days}d" })
@@ -1126,6 +1136,210 @@ function Complete-Pack {
     $script:LastPack = $result
     Write-Host "Evidence pack: $result" -ForegroundColor Cyan
     Write-Host 'The pack holds tenant data. Keep it where your evidence handling rules allow.' -ForegroundColor DarkGray
+}
+
+# ---------------------------------------------------------------------------------------------
+# Perception MCP: the session transcript. The MCP server is the only documented source of what agents said and did inside a
+# session: their messages, tool requests and outputs, and permission requests and answers. It takes a delegated token for the
+# Security Copilot API, a different resource from Microsoft Graph, so it needs a sign-in of its own.
+# Read-only: only the tools below can be called; starting or stopping a session is refused.
+# ---------------------------------------------------------------------------------------------
+$script:McpEndpoint = 'https://perception.microsoft.com/mcp'
+$script:McpScope = 'https://api.securitycopilot.microsoft.com/Perception.Operate.All'
+$script:GraphCliClientId = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
+$script:McpReadTools = @('list_playbooks', 'list_sessions', 'get_session', 'list_agent_runs', 'get_agent_run', 'get_agent_run_messages', 'list_outputs', 'read_output', 'get_session_summary')
+$script:McpRequestId = 0
+
+# The sign-in library ships with the Graph module; it is loaded from there when the Graph module has not loaded it yet.
+function Initialize-Msal {
+    if ('Microsoft.Identity.Client.PublicClientApplicationBuilder' -as [type]) { return }
+    $module = Get-Module Microsoft.Graph.Authentication
+    if (-not $module) { $module = Get-Module -ListAvailable Microsoft.Graph.Authentication | Sort-Object Version -Descending | Select-Object -First 1 }
+    if (-not $module) { throw 'The Microsoft.Graph.Authentication module is needed for the transcript sign-in.' }
+    # MSAL needs Microsoft.IdentityModel.Abstractions loaded first; the module ships a newer version than MSAL names, which .NET accepts.
+    if (-not ([AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'Microsoft.IdentityModel.Abstractions' })) {
+        Add-Type -Path (Join-Path $module.ModuleBase 'Dependencies/Microsoft.IdentityModel.Abstractions.dll')
+    }
+    Add-Type -Path (Join-Path $module.ModuleBase 'Dependencies/Core/Microsoft.Identity.Client.dll')
+}
+
+# A token for the Perception MCP server. A token still valid for five minutes is reused, then a silent refresh is tried, then the
+# Microsoft sign-in page opens in the browser. The Graph module's sign-in cannot be reused: it holds Graph tokens only.
+function Get-PerceptionMcpToken {
+    param([string]$Tenant = 'organizations', [string]$Client = $script:GraphCliClientId, [string]$LoginHint, [int]$TimeoutMinutes = 5)
+    if ($script:McpAccessToken) { return $script:McpAccessToken }
+    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { return $script:McpToken.AccessToken }
+    Initialize-Msal
+    if (-not $script:McpApp) {
+        $script:McpApp = [Microsoft.Identity.Client.PublicClientApplicationBuilder]::Create($Client).WithAuthority("https://login.microsoftonline.com/$Tenant").WithRedirectUri('http://localhost').Build()
+    }
+    $scopes = [string[]]@($script:McpScope)
+    $result = $null
+    $account = @($script:McpApp.GetAccountsAsync().GetAwaiter().GetResult()) | Select-Object -First 1
+    if ($account) {
+        try { $result = $script:McpApp.AcquireTokenSilent($scopes, $account).ExecuteAsync().GetAwaiter().GetResult() } catch { Write-Verbose $_.Exception.Message }
+    }
+    if (-not $result) {
+        $builder = $script:McpApp.AcquireTokenInteractive($scopes)
+        if ($LoginHint) { $builder = $builder.WithLoginHint($LoginHint) }
+        $cancel = [Threading.CancellationTokenSource]::new([TimeSpan]::FromMinutes($TimeoutMinutes))
+        try { $result = $builder.ExecuteAsync($cancel.Token).GetAwaiter().GetResult() }
+        catch { throw (Get-McpSignInHelp "$($_.Exception.Message)") }
+        finally { $cancel.Dispose() }
+    }
+    $script:McpToken = [pscustomobject]@{ AccessToken = $result.AccessToken; ExpiresOn = $result.ExpiresOn.UtcDateTime; Account = "$($result.Account.Username)" }
+    $result.AccessToken
+}
+
+function Get-McpSignInHelp {
+    param([string]$Message)
+    $first = $Message.Split("`n")[0].Trim()
+    $hint = switch -Regex ($Message) {
+        'AADSTS65001|AADSTS90094|AADSTS90008|admin' { 'Perception.Operate.All on the Security Copilot API has not been consented for this app. An administrator grants it once, for Microsoft Graph Command Line Tools or for your own app registration (-ClientId).' }
+        'AADSTS650057|AADSTS500011|AADSTS650052' { 'The Security Copilot API does not accept this app. Sign in with an app registration of your own that has Perception.Operate.All (-ClientId).' }
+        'AADSTS50011' { 'The app has no matching redirect URI. Add http://localhost under Authentication > Mobile and desktop applications.' }
+        '(?i)cancel|timed out|timeout' { 'The transcript sign-in was not completed.' }
+    }
+    if ($hint) { "$hint (Original error: $first)" } else { $Message }
+}
+
+# An MCP message from a response body: plain JSON, or a server-sent event stream whose data lines hold JSON-RPC messages.
+function ConvertFrom-McpPayload {
+    param([string]$Text, [object]$Id)
+    $trimmed = $Text.Trim()
+    if ($trimmed.StartsWith('{') -or $trimmed.StartsWith('[')) { return ($trimmed | ConvertFrom-Json -Depth 64) }
+    $messages = foreach ($line in $Text -split "`r?`n") {
+        if ($line -match '^data:\s?(.*)$' -and $Matches[1].Trim()) { $Matches[1] | ConvertFrom-Json -Depth 64 }
+    }
+    $answer = @($messages | Where-Object { $_.PSObject.Properties['id'] -and "$($_.id)" -eq "$Id" }) | Select-Object -Last 1
+    if ($answer) { return $answer }
+    @($messages) | Select-Object -Last 1
+}
+
+function Invoke-McpRequest {
+    param([string]$Method, [hashtable]$Params, [switch]$Notification)
+    $body = [ordered]@{ jsonrpc = '2.0'; method = $Method }
+    $id = $null
+    if (-not $Notification) { $script:McpRequestId++; $id = $script:McpRequestId; $body['id'] = $id }
+    if ($Params) { $body['params'] = $Params }
+    $headers = @{ Authorization = "Bearer $(Get-PerceptionMcpToken)"; Accept = 'application/json, text/event-stream'; 'MCP-Protocol-Version' = '2025-06-18' }
+    if ($script:McpSessionId) { $headers['Mcp-Session-Id'] = $script:McpSessionId }
+    $response = Invoke-WebRequest -Method POST -Uri $script:McpEndpoint -Headers $headers -Body ($body | ConvertTo-Json -Depth 12 -Compress) -ContentType 'application/json' -TimeoutSec 180
+    $session = @($response.Headers['Mcp-Session-Id']) | Select-Object -First 1
+    if ($session) { $script:McpSessionId = "$session" }
+    if ($Notification) { return }
+    $text = if ($response.Content -is [byte[]]) { [Text.Encoding]::UTF8.GetString($response.Content) } else { "$($response.Content)" }
+    $message = ConvertFrom-McpPayload -Text $text -Id $id
+    if ($message.PSObject.Properties['error'] -and $message.error) { throw "MCP $Method failed: $($message.error.code) $($message.error.message)" }
+    $message.result
+}
+
+function Connect-PerceptionMcp {
+    if ($script:McpConnected) { return }
+    $script:McpSessionId = $null
+    $null = Invoke-McpRequest -Method 'initialize' -Params @{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = @{ name = 'Perception-Audit-Console'; version = '1.0' } }
+    Invoke-McpRequest -Method 'notifications/initialized' -Notification
+    $script:McpConnected = $true
+}
+
+# Call one read-only MCP tool and return its structured result, or its text parsed as JSON when it is JSON.
+function Invoke-McpTool {
+    param([string]$Name, [hashtable]$Arguments = @{})
+    if ($script:McpReadTools -notcontains $Name) { throw "The MCP tool $Name is not one this read-only tool calls." }
+    Connect-PerceptionMcp
+    $result = Invoke-McpRequest -Method 'tools/call' -Params @{ name = $Name; arguments = $Arguments }
+    $text = (@($result.content) | Where-Object { $_.type -eq 'text' } | ForEach-Object { $_.text }) -join "`n"
+    if ($result.PSObject.Properties['isError'] -and $result.isError) { throw "MCP tool $Name failed: $text" }
+    if ($result.PSObject.Properties['structuredContent'] -and $null -ne $result.structuredContent) { return $result.structuredContent }
+    if ($text -match '^\s*[\[{]') { try { return ($text | ConvertFrom-Json -Depth 64) } catch { Write-Verbose 'Not JSON.' } }
+    [pscustomobject]@{ text = $text }
+}
+
+# Every item of a paged MCP tool, following continuationToken.
+function Get-McpPaged {
+    param([string]$Name, [hashtable]$Arguments = @{}, [int]$Max = 100000)
+    $n = 0
+    $token = $null
+    do {
+        $args2 = @{} + $Arguments
+        if ($token) { $args2['continuationToken'] = $token }
+        $page = Invoke-McpTool -Name $Name -Arguments $args2
+        foreach ($v in @($page.value)) { if ($null -ne $v -and $n -lt $Max) { $v; $n++ } }
+        $token = if ($page.PSObject.Properties['continuationToken']) { [string]$page.continuationToken } else { '' }
+    } while ($token -and $n -lt $Max)
+}
+
+# A message's content as text: structured content is kept as JSON.
+function ConvertTo-MessageText {
+    param([object]$Content)
+    if ($null -eq $Content) { return '' }
+    if ($Content -is [string]) { return $Content }
+    $Content | ConvertTo-Json -Compress -Depth 20
+}
+
+# One transcript message as a row. Tool requests read "[Tool Call] name(arguments)" and tool outputs "[Tool Result] name: output",
+# so the tool's name is lifted into its own column. Message times come with the server's offset and are written as UTC.
+function ConvertTo-TranscriptRow {
+    param([object]$Message, [string]$Agent, [string]$RunId)
+    $content = ConvertTo-MessageText $Message.content
+    $tool = ''
+    if ($content -match '^\[Tool Call\]\s+([^\s(]+)\(') { $tool = $Matches[1] }
+    elseif ($content -match '^\[Tool Result\]\s+([^:\s]+):') { $tool = $Matches[1] }
+    $when = $Message.timestamp
+    $time = if ($when -is [datetime] -or $when -is [datetimeoffset]) { ConvertTo-UtcText $when }
+            elseif ("$when") { try { ConvertTo-UtcText ([datetimeoffset]::Parse("$when", [Globalization.CultureInfo]::InvariantCulture)) } catch { "$when" } }
+            else { '' }
+    [pscustomobject][ordered]@{
+        Timestamp = $time
+        Agent     = $Agent
+        Role      = "$($Message.role)"
+        Type      = "$($Message.type)"
+        Tool      = $tool
+        Content   = $content
+        Author    = if ($Message.author) { "$($Message.author.role) $($Message.author.id)".Trim() } else { '' }
+        TurnId    = "$($Message.turnId)"
+        Sequence  = "$($Message.sequenceId)"
+        RunId     = $RunId
+        MessageId = "$($Message.messageId)"
+    }
+}
+
+# The whole transcript of a session: every message of every agent run, oldest first.
+function Get-SessionTranscript {
+    param([string]$SessionId, [int]$MaxMessagesPerRun = 5000)
+    $runs = @(Get-McpPaged -Name 'list_agent_runs' -Arguments @{ sessionId = $SessionId })
+    $rows = foreach ($run in $runs) {
+        $agent = if ($run.agent) { "$($run.agent.displayName)" } else { '' }
+        foreach ($m in (Get-McpPaged -Name 'get_agent_run_messages' -Arguments @{ sessionId = $SessionId; agentRunId = "$($run.id)"; pageSize = 200 } -Max $MaxMessagesPerRun)) {
+            ConvertTo-TranscriptRow -Message $m -Agent $agent -RunId "$($run.id)"
+        }
+    }
+    @($rows | Sort-Object Timestamp, Sequence)
+}
+
+# A token for the transcript, as data the console can keep and hand to its background work.
+function Get-McpTokenInfo {
+    param([string]$Tenant)
+    $null = Get-PerceptionMcpToken -Tenant $Tenant
+    $script:McpToken
+}
+
+# The transcript and summary of a session for the evidence pack.
+function Write-TranscriptSources {
+    param([string]$SessionId)
+    $started = Get-Date
+    $request = 'Perception MCP server: list_agent_runs, get_agent_run_messages'
+    try {
+        $rows = @(Get-SessionTranscript -SessionId $SessionId)
+        Write-Source -Source 'Perception MCP: transcript' -File 'perception-transcript.csv' -Rows $rows -Started $started -Request $request
+    } catch { Write-Source -Source 'Perception MCP: transcript' -File '' -Rows @() -Started $started -Request $request -ErrorText "$($_.Exception.Message)" }
+    $started = Get-Date
+    try {
+        $summary = Invoke-McpTool -Name 'get_session_summary' -Arguments @{ sessionId = $SessionId }
+        $text = "$($summary.text)"
+        if ($text) { Set-Content -LiteralPath (Join-Path $script:PackDir 'session-summary.md') -Value $text -Encoding utf8 }
+        Write-Source -Source 'Perception MCP: session summary' -File '' -Rows @() -Started $started -Request 'Perception MCP server: get_session_summary' -Status $(if ($text) { 'ok' } else { 'skipped' }) -ErrorText $(if ($text) { 'Saved as session-summary.md' } else { 'The session has no summary.' })
+    } catch { Write-Source -Source 'Perception MCP: session summary' -File '' -Rows @() -Started $started -Request 'Perception MCP server: get_session_summary' -ErrorText "$($_.Exception.Message)" }
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1327,6 +1541,7 @@ function Get-SessionRecordRows {
 # An evidence pack made from the console: the same collection the command line runs.
 function Invoke-ConsolePack {
     param([string]$Mode, [string]$SessionId, [int]$Days = 7, [string]$Folder)
+    $withTranscript = [bool]$script:McpAccessToken
     $script:Sources = New-Object 'System.Collections.Generic.List[object]'
     $script:LastPack = ''
     $started = Get-Date
@@ -1338,8 +1553,8 @@ function Invoke-ConsolePack {
     $null = $Skip, $NoOutputs, $Zip, $AuditDays, $AgentName, $IncludeToolRunsFromAudit, $DownloadOutputs, $RateCard, $MaxSessions, $MaxSignInsPerAgent
     if ($Mode -eq 'Session') {
         $script:PackDir = New-PackFolder -Requested $Folder -Name "session-$SessionId-$stamp"
-        Invoke-SessionCollect -SessionId $SessionId
-        Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $SessionId; Source = 'console' } -Started $started -Note ''
+        Invoke-SessionCollect -SessionId $SessionId -WithTranscript:$withTranscript
+        Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $SessionId; Source = 'console'; Transcript = $withTranscript } -Started $started -Note ''
     } else {
         $script:PackDir = New-PackFolder -Requested $Folder -Name "collect-$stamp"
         $null = Invoke-Collect
@@ -1374,7 +1589,8 @@ function Get-GraphAccessToken {
 
 function Start-ConsoleWork {
     param([string]$Label, [string]$Command, [hashtable]$Arguments = @{}, [scriptblock]$OnDone, [object]$Context)
-    $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo }
+    $mcp = if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpToken.AccessToken } else { '' }
+    $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo; McpAccessToken = $mcp }
     $path = $script:ScriptPath
     $token = Get-GraphAccessToken
     $job = Start-ThreadJob -ScriptBlock {
@@ -1386,6 +1602,7 @@ function Start-ConsoleWork {
         & $using:Command @splat
     }
     $script:Work.Add([pscustomobject]@{ Label = $Label; Job = $job; OnDone = $OnDone; Context = $Context; Started = Get-Date })
+    Write-ConsoleLog "$Label started ($Command)"
     Update-WorkStatus
 }
 
@@ -1397,15 +1614,45 @@ function Update-ConsoleWork {
         if (-not $err -and $w.Job.State -eq 'Failed') { $err = "$($w.Job.ChildJobs[0].JobStateInfo.Reason.Message)" }
         Remove-Job -Job $w.Job -Force
         [void]$script:Work.Remove($w)
-        try { & $w.OnDone $out $err $w.Context } catch { Set-ConsoleStatus "Could not show $($w.Label): $($_.Exception.Message)" }
+        Write-ConsoleLog ('{0} finished in {1:N0}s, {2} items{3}' -f $w.Label, ((Get-Date) - $w.Started).TotalSeconds, @($out).Count, $(if ($err) { ", error: $err" }))
+        try { & $w.OnDone $out $err $w.Context }
+        catch {
+            Write-ConsoleLog "Showing $($w.Label) failed: $($_.Exception.Message) at $($_.InvocationInfo.ScriptLineNumber)"
+            Set-ConsoleStatus "Could not show $($w.Label): $($_.Exception.Message)"
+        }
     }
     Update-WorkStatus
+}
+
+# The console's log: each piece of work started and finished, with its error, under %LOCALAPPDATA%\Perception-Audit-Console\logs.
+# It holds no tenant data beyond labels, counts and error messages.
+function Write-ConsoleLog {
+    param([string]$Text)
+    try {
+        $folder = Join-Path $script:DataRoot 'logs'
+        $null = New-Item -ItemType Directory -Force -Path $folder
+        Add-Content -LiteralPath (Join-Path $folder ('console-{0:yyyyMMdd}.log' -f (Get-Date))) -Value ('{0:o} {1}' -f (Get-Date).ToUniversalTime(), $Text) -Encoding utf8
+    } catch { Write-Verbose $_.Exception.Message }
 }
 
 function Update-WorkStatus {
     if (-not $script:Ui) { return }
     $running = @($script:Work | ForEach-Object { $_.Label })
     $script:Ui.WorkText.Text = if ($running) { 'Working: ' + ($running -join ', ') } else { 'Ready' }
+}
+
+# Run what a button or double-click asks for. WPF swallows an error raised in a handler, so it is logged, shown in the status
+# bar, and explained in a message box instead.
+function Invoke-ConsoleAction {
+    param([string]$Name, [scriptblock]$Action)
+    Write-ConsoleLog "Action: $Name"
+    try { & $Action }
+    catch {
+        $where = if ($_.InvocationInfo) { " (line $($_.InvocationInfo.ScriptLineNumber))" } else { '' }
+        Write-ConsoleLog "Action $Name failed: $($_.Exception.Message)$where"
+        Set-ConsoleStatus "$Name failed: $($_.Exception.Message)"
+        [Windows.MessageBox]::Show("$Name failed: $($_.Exception.Message)$where", 'Perception Audit Console', 'OK', 'Warning') | Out-Null
+    }
 }
 
 function Set-ConsoleStatus {
@@ -1579,6 +1826,24 @@ STYLES
         </DockPanel>
       </TabItem>
       <TabItem Header="Tools"><DataGrid x:Name="ToolsGrid" Margin="8"/></TabItem>
+      <TabItem Header="Transcript">
+        <DockPanel Margin="8">
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+              <Button x:Name="LoadTranscript" Content="Load transcript" Style="{StaticResource BtnAccent}"/>
+              <Button x:Name="ExportTranscript" Content="Export transcript" Style="{StaticResource Btn}" Margin="0"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal">
+              <TextBox x:Name="TranscriptSearch" Width="260" Margin="0,0,10,0" ToolTip="Search every column"/>
+              <ComboBox x:Name="TranscriptType" Width="180" Margin="0,0,10,0"/>
+              <CheckBox x:Name="HideUsage" Content="Hide usage markers" IsChecked="True" VerticalAlignment="Center"/>
+              <TextBlock x:Name="TranscriptCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+            </StackPanel>
+          </DockPanel>
+          <TextBox x:Name="MessageText" DockPanel.Dock="Bottom" Height="170" Margin="0,8,0,0" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12"/>
+          <DataGrid x:Name="TranscriptGrid"/>
+        </DockPanel>
+      </TabItem>
     </TabControl>
   </DockPanel>
 </Window>
@@ -1696,9 +1961,39 @@ function Start-PackWork {
     }
 }
 
+# Load a session's transcript: sign in for the MCP server first when no token is held, then read the transcript in the background.
+function Start-TranscriptLoad {
+    param([hashtable]$Window)
+    Write-ConsoleLog "Transcript requested; token held: $([bool]($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)))"
+    $Window.LoadTranscript.IsEnabled = $false
+    $load = {
+        param($x)
+        $x.TranscriptCount.Text = 'Reading the transcript...'
+        Start-ConsoleWork -Label 'transcript' -Command 'Get-SessionTranscript' -Arguments @{ SessionId = $x.SessionId } -Context $x -OnDone {
+            param($out, $err, $y)
+            $y.LoadTranscript.IsEnabled = $true
+            if ($err) { $y.TranscriptCount.Text = "The transcript could not be read: $err"; return }
+            $y.Transcript = @($out)
+            $y.TranscriptType.ItemsSource = @('All') + @($y.Transcript | Select-Object -ExpandProperty Type -Unique | Sort-Object)
+            $y.TranscriptType.SelectedIndex = 0
+            $y.LoadTranscript.Content = 'Reload transcript'
+        }
+    }
+    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load $Window; return }
+    $Window.TranscriptCount.Text = 'Sign in for the Perception MCP server in the browser page that opens...'
+    $Window['Load'] = $load
+    Start-ConsoleWork -Label 'transcript sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId } -Context $Window -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.LoadTranscript.IsEnabled = $true; $x.TranscriptCount.Text = "No transcript: $err"; return }
+        $script:McpToken = @($out)[-1]
+        & $x.Load $x
+    }
+}
+
 function Show-SessionWindow {
     param([object]$Row)
-    if (-not $Row) { return }
+    if (-not $Row) { Set-ConsoleStatus 'Select a session first.'; return }
+    Write-ConsoleLog "Opening session $($Row.SessionId)"
     $win = New-ConsoleWindow $script:SessionXaml
     $d = Get-NamedElements -Window $win -Xaml $script:SessionXaml
     $d['Window'] = $win; $d['SessionId'] = $Row.SessionId; $d['Timeline'] = @()
@@ -1709,9 +2004,9 @@ function Show-SessionWindow {
     $d.SubHeading.Text = "Started $($Row.Started) UTC, $($Row.Minutes) minutes. $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' }) Agents: $($Row.Agents)."
     $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
     $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
-    $d.Defender.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" })
-    $d.Pack.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId })
-    $d.ExportTimeline.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Timeline -Name "timeline-$($x.SessionId).csv" })
+    $d.Defender.Add_Click({ param($s) Invoke-ConsoleAction 'Open in Defender' { $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" } })
+    $d.Pack.Add_Click({ param($s) Invoke-ConsoleAction 'Save evidence pack' { $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId } })
+    $d.ExportTimeline.Add_Click({ param($s) Invoke-ConsoleAction 'Export timeline' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Timeline -Name "timeline-$($x.SessionId).csv" } })
     $filter = {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
@@ -1721,6 +2016,22 @@ function Show-SessionWindow {
     }
     $d.TimelineSearch.Add_TextChanged($filter)
     $d.TimelineSource.Add_SelectionChanged($filter)
+    $d['Transcript'] = @()
+    $d.TranscriptCount.Text = 'The transcript holds every agent message, tool request with its arguments, and tool output. Loading it opens a browser sign-in for the Perception MCP server.'
+    $transcriptFilter = {
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $rows = @(Select-MatchingRows -Rows $x.Transcript -Text $x.TranscriptSearch.Text -Column 'Type' -Value "$($x.TranscriptType.SelectedItem)")
+        if ($x.HideUsage.IsChecked) { $rows = @($rows | Where-Object { -not ($_.Type -eq 'agentMessage' -and $_.Content -eq 'Usage') }) }
+        $x.TranscriptGrid.ItemsSource = $rows
+        if (@($x.Transcript).Count) { $x.TranscriptCount.Text = '{0:N0} of {1:N0} messages' -f $rows.Count, @($x.Transcript).Count }
+    }
+    $d.TranscriptSearch.Add_TextChanged($transcriptFilter)
+    $d.TranscriptType.Add_SelectionChanged($transcriptFilter)
+    $d.HideUsage.Add_Click($transcriptFilter)
+    $d.TranscriptGrid.Add_SelectionChanged({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; $r = $x.TranscriptGrid.SelectedItem; $x.MessageText.Text = if ($r) { "$($r.Content)" } else { '' } })
+    $d.ExportTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Export transcript' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Transcript -Name "transcript-$($x.SessionId).csv" } })
+    $d.LoadTranscript.Add_Click({ param($s) Invoke-ConsoleAction 'Load transcript' { Start-TranscriptLoad ([Windows.Window]::GetWindow($s).Tag) } })
     $win.Show()
 
     $days = [Math]::Min(30, [Math]::Max(1, [int][Math]::Ceiling(((Get-Date).ToUniversalTime() - ([datetime]"$($Row.Started)").ToUniversalTime()).TotalDays) + 1))
@@ -1765,15 +2076,15 @@ function Show-Console {
     $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
     $script:Ui.NavSessions.Add_Checked({ Select-ConsolePage 'Sessions' })
     $script:Ui.NavCoverage.Add_Checked({ Select-ConsolePage 'Coverage' })
-    $script:Ui.Refresh.Add_Click({ Start-ConsoleRefresh; Start-CoverageCheck })
+    $script:Ui.Refresh.Add_Click({ Invoke-ConsoleAction 'Refresh' { Start-ConsoleRefresh; Start-CoverageCheck } })
     $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
-    $script:Ui.PackPeriod.Add_Click({ Start-PackWork -Mode 'Collect' })
+    $script:Ui.PackPeriod.Add_Click({ Invoke-ConsoleAction 'Save evidence pack' { Start-PackWork -Mode 'Collect' } })
     $script:Ui.SessionSearch.Add_TextChanged({ Show-SessionList })
     $script:Ui.SessionInitiation.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Show-SessionList } })
-    $script:Ui.SessionGrid.Add_MouseDoubleClick({ Show-SessionWindow $script:Ui.SessionGrid.SelectedItem })
-    $script:Ui.OpenSession.Add_Click({ Show-SessionWindow $script:Ui.SessionGrid.SelectedItem })
-    $script:Ui.OpenDefender.Add_Click({ $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } })
-    $script:Ui.ExportSessions.Add_Click({ Save-GridRows -Rows @($script:Ui.SessionGrid.ItemsSource) -Name 'perception-sessions.csv' })
+    $script:Ui.SessionGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
+    $script:Ui.OpenSession.Add_Click({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
+    $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
+    $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows @($script:Ui.SessionGrid.ItemsSource) -Name 'perception-sessions.csv' } })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(400)
@@ -1835,8 +2146,13 @@ $stamp = '{0:yyyyMMdd-HHmmss}' -f $runStarted
 if ($mode -eq 'Session') {
     $script:PackDir = New-PackFolder -Requested $OutDir -Name "session-$Session-$stamp"
     Write-Host "Collecting session $Session" -ForegroundColor Cyan
-    Invoke-SessionCollect -SessionId $Session
-    Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $Session; Skip = @($Skip); DownloadOutputs = (-not $NoOutputs -and $Skip -notcontains 'Sessions') } -Started $runStarted -Note 'Session chat, task steps, and approvals are in the Perception portal only.'
+    if ($Transcript) {
+        Write-Host 'Signing in for the session transcript: a browser page opens.' -ForegroundColor DarkGray
+        try { $null = Get-PerceptionMcpToken -Tenant $context.TenantId -Client $(if ($ClientId) { $ClientId } else { $script:GraphCliClientId }) -LoginHint $context.Account }
+        catch { Write-Warning "The transcript is skipped: $($_.Exception.Message)" }
+    }
+    Invoke-SessionCollect -SessionId $Session -WithTranscript:($Transcript -and $script:McpToken)
+    Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $Session; Skip = @($Skip); Transcript = [bool]$Transcript; DownloadOutputs = (-not $NoOutputs -and $Skip -notcontains 'Sessions') } -Started $runStarted -Note 'Session chat, task steps, and approvals are in the Perception portal only.'
 } else {
     $script:PackDir = New-PackFolder -Requested $OutDir -Name "collect-$stamp"
     Write-Host ("Collecting {0} days of Perception evidence{1}" -f $Days, $(if ($AgentName) { " for $AgentName" })) -ForegroundColor Cyan
