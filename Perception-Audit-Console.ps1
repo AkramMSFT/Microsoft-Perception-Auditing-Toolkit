@@ -32,6 +32,10 @@
 .PARAMETER SignIn
   Sign in once with every permission the tool uses. Later runs reuse the saved sign-in.
 
+.PARAMETER Gui
+  Open the desktop console (Windows): Home, Sessions with each session's timeline, tools and evidence pack, and Coverage.
+  Start-Console.cmd opens it from the extracted folder.
+
 .PARAMETER TenantId
   Optional. The tenant to sign in to (GUID or domain). PERCEPTION_AUDIT_TENANT_ID sets it for every run.
 
@@ -70,6 +74,9 @@ param(
 
     [Parameter(ParameterSetName = 'SignIn', Mandatory)]
     [switch]$SignIn,
+
+    [Parameter(ParameterSetName = 'Gui', Mandatory)]
+    [switch]$Gui,
 
     [Parameter(ParameterSetName = 'Collect')]
     [ValidateRange(1, 30)][int]$Days = 7,
@@ -175,6 +182,9 @@ function Get-RequiredScope {
     param([string]$Mode, [string[]]$Skip, [switch]$IncludeAudit)
     if ($Mode -eq 'SignIn') { return @('ThreatHunting.Read.All', 'Perception.Read.All', 'Application.Read.All', 'User.Read.All', 'AuditLog.Read.All', 'AuditLogsQuery.Read.All') }
     $scopes = @('ThreatHunting.Read.All')
+    # The console asks only for hunting, which every page needs; the token also carries whatever else has been consented, and the
+    # Coverage page shows which sources that opens.
+    if ($Mode -eq 'Gui') { return $scopes }
     if ($Mode -eq 'Session') { return $(if ($Skip -contains 'Sessions') { $scopes } else { $scopes + 'Perception.Read.All' }) }
     if ($Skip -notcontains 'Sessions') { $scopes += 'Perception.Read.All' }
     if ($Skip -notcontains 'Identities') { $scopes += 'Application.Read.All', 'User.Read.All' }
@@ -404,13 +414,21 @@ function Format-GraphError {
     $text
 }
 
-# A Graph call, retried on throttling (429) and transient 5xx with the service's delay.
+# A Graph call, retried on throttling (429) and transient 5xx with the service's delay. The console's background work has no
+# Graph module session, so it is given the signed-in user's token and calls Graph directly.
 function Invoke-Graph {
     param([string]$Method = 'GET', [string]$Uri, [object]$Body)
     $call = @{ Method = $Method; Uri = $Uri; OutputType = 'PSObject' }
     if ($null -ne $Body) { $call['Body'] = ($Body | ConvertTo-Json -Depth 8); $call['ContentType'] = 'application/json' }
     for ($attempt = 1; ; $attempt++) {
-        try { return Invoke-MgGraphRequest @call }
+        try {
+            if ($script:AccessToken) {
+                $rest = @{ Method = $Method; Uri = $Uri; Headers = @{ Authorization = "Bearer $($script:AccessToken)" }; TimeoutSec = 300 }
+                if ($call.ContainsKey('Body')) { $rest['Body'] = $call['Body']; $rest['ContentType'] = 'application/json' }
+                return Invoke-RestMethod @rest
+            }
+            return Invoke-MgGraphRequest @call
+        }
         catch {
             $resp = $_.Exception.Response
             $code = if ($resp -and $resp.StatusCode) { [int]$resp.StatusCode } else { 0 }
@@ -571,9 +589,15 @@ function Get-OutputExtension {
 function Save-SessionOutput {
     param([string]$Uri, [string]$Folder, [string]$BaseName)
     $null = New-Item -ItemType Directory -Force -Path $Folder
-    $response = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType HttpResponseMessage
-    $type = "$($response.Content.Headers.ContentType.MediaType)"
-    $bytes = [byte[]]$response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    if ($script:AccessToken) {
+        $response = Invoke-WebRequest -Method GET -Uri $Uri -Headers @{ Authorization = "Bearer $($script:AccessToken)" } -TimeoutSec 300
+        $type = ("$($response.Headers['Content-Type'])" -split ';')[0].Trim()
+        $bytes = [byte[]]$response.RawContentStream.ToArray()
+    } else {
+        $response = Invoke-MgGraphRequest -Method GET -Uri $Uri -OutputType HttpResponseMessage
+        $type = "$($response.Content.Headers.ContentType.MediaType)"
+        $bytes = [byte[]]$response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    }
     $path = Join-Path $Folder ($BaseName + (Get-OutputExtension -Bytes $bytes -Type $type))
     [IO.File]::WriteAllBytes($path, $bytes)
     [pscustomobject]@{ Path = $path; ContentType = $type; Bytes = $bytes.Length }
@@ -1087,7 +1111,7 @@ function Invoke-SessionCollect {
 function Complete-Pack {
     param([string]$Mode, [hashtable]$Parameters, [datetime]$Started, [string]$Note)
     $script:Sources | Export-Csv -LiteralPath (Join-Path $script:PackDir '_summary.csv') -Encoding utf8
-    $context = try { Get-MgContext } catch { $null }
+    $context = if ($script:ContextInfo) { $script:ContextInfo } else { try { Get-MgContext } catch { $null } }
     $manifest = New-Manifest -Mode $Mode -Parameters $Parameters -Started $Started -Context $context -Sources $script:Sources.ToArray() -Files @(Get-PackFiles $script:PackDir)
     $manifest | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $script:PackDir 'manifest.json') -Encoding utf8
     $counts = $script:Sources | Group-Object Status | ForEach-Object { "$($_.Count) $($_.Name)" }
@@ -1099,8 +1123,667 @@ function Complete-Pack {
         Compress-Archive -Path (Join-Path $script:PackDir '*') -DestinationPath $zipPath -Force
         $result = $zipPath
     }
+    $script:LastPack = $result
     Write-Host "Evidence pack: $result" -ForegroundColor Cyan
     Write-Host 'The pack holds tenant data. Keep it where your evidence handling rules allow.' -ForegroundColor DarkGray
+}
+
+# ---------------------------------------------------------------------------------------------
+# Console: data. These shape query rows for the pages and hold no window code, so the tests can reach them.
+# ---------------------------------------------------------------------------------------------
+$script:ScriptPath = $PSCommandPath
+
+# A query from ./queries with its parameters set, returned as rows ready for a grid.
+function Invoke-NamedQuery {
+    param([string]$Name, [hashtable]$Parameters = @{})
+    $text = Get-QueryText $Name
+    foreach ($k in $Parameters.Keys) { $text = Set-KqlParameter -Text $text -Name $k -Value $Parameters[$k] }
+    @(Invoke-HuntingQuery -Text $text | ForEach-Object { ConvertTo-FlatRow $_ })
+}
+
+# A JSON list from a query cell, as plain text.
+function ConvertTo-ListText {
+    param([object]$Value)
+    if ($null -eq $Value -or "$Value" -eq '') { return '' }
+    $text = "$Value"
+    if ($text -notmatch '^\s*\[') { return $text }
+    try { (@($text | ConvertFrom-Json) | ForEach-Object { "$_" }) -join ', ' } catch { $text }
+}
+
+function ConvertTo-Number {
+    param([object]$Value)
+    $n = 0.0
+    if ([double]::TryParse("$Value", [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { $n } else { 0 }
+}
+
+function Format-Count {
+    param([double]$Value)
+    if ($Value -ge 1000000) { return ('{0:0.#}M' -f ($Value / 1000000)) }
+    if ($Value -ge 10000) { return ('{0:0.#}k' -f ($Value / 1000)) }
+    ('{0:N0}' -f $Value)
+}
+
+# The Sessions page rows: one per session, newest first.
+function ConvertTo-SessionListRow {
+    param([object[]]$Rows)
+    foreach ($r in @($Rows | Sort-Object { "$($_.Started)" } -Descending)) {
+        [pscustomobject][ordered]@{
+            Started      = $r.Started
+            Minutes      = ConvertTo-Number $r.DurationMinutes
+            StartedBy    = ConvertTo-ListText $r.StartedBy
+            Initiation   = $r.Initiation
+            Agents       = ConvertTo-ListText $r.Agents
+            ToolCalls    = ConvertTo-Number $r.ToolCalls
+            McpToolCalls = ConvertTo-Number $r.McpToolCalls
+            SkillCalls   = ConvertTo-Number $r.SkillCalls
+            FailedTools  = ConvertTo-Number $r.FailedToolCalls
+            ModelCalls   = ConvertTo-Number $r.ModelCalls
+            Outputs      = ConvertTo-Number $r.OutputMessages
+            SessionId    = $r.SessionId
+        }
+    }
+}
+
+# The work each agent did in the period, most model calls first.
+function Get-AgentWorkRows {
+    param([object[]]$Consumption)
+    foreach ($g in @($Consumption | Group-Object Agent)) {
+        $sum = { param($n) ($g.Group | ForEach-Object { ConvertTo-Number $_.$n } | Measure-Object -Sum).Sum }
+        [pscustomobject][ordered]@{
+            Agent          = $g.Name
+            Days           = @($g.Group | Select-Object -ExpandProperty Day -Unique).Count
+            Sessions       = & $sum 'Sessions'
+            ModelCalls     = & $sum 'ModelCalls'
+            ToolCalls      = & $sum 'ToolCalls'
+            McpToolCalls   = & $sum 'McpToolCalls'
+            FailedTools    = & $sum 'FailedToolCalls'
+            OutputMessages = & $sum 'OutputMessages'
+            ActiveMinutes  = & $sum 'ActiveMinutes'
+        }
+    }
+}
+
+# The Home cards. A dataset that has not arrived is $null and its card says so; one that failed shows why.
+function Get-HomeCards {
+    param([hashtable]$Data, [hashtable]$Errors = @{})
+    $state = {
+        param([string]$Key)
+        if ($Errors.ContainsKey($Key)) { return 'failed' }
+        if (-not $Data.ContainsKey($Key) -or $null -eq $Data[$Key]) { return 'loading' }
+        'ready'
+    }
+    $card = {
+        param([string]$Key, [string]$Title, [string]$Target, [scriptblock]$Fill)
+        $s = & $state $Key
+        $value = '...'; $note = 'Loading'
+        if ($s -eq 'failed') { $value = '-'; $note = "Not available: $($Errors[$Key])" }
+        elseif ($s -eq 'ready') { $v = & $Fill @($Data[$Key]); $value = $v[0]; $note = $v[1] }
+        [pscustomobject]@{ Key = $Key; Title = $Title; Value = $value; Note = $note; Target = $Target }
+    }
+    & $card 'sessions' 'Sessions' 'Sessions' {
+        param($rows)
+        $byPerson = @($rows | Where-Object { (ConvertTo-ListText $_.StartedBy) -ne '' }).Count
+        (Format-Count $rows.Count), ('{0} started by a person, {1} by an agent or automation' -f $byPerson, ($rows.Count - $byPerson))
+    }
+    & $card 'sessions' 'People who ran agents' 'Sessions' {
+        param($rows)
+        $people = @($rows | ForEach-Object { (ConvertTo-ListText $_.StartedBy) -split ',\s*' } | Where-Object { $_ } | Select-Object -Unique)
+        (Format-Count $people.Count), 'Distinct users who started a session'
+    }
+    & $card 'consumption' 'Model calls' 'Home' {
+        param($rows)
+        $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ModelCalls } | Measure-Object -Sum).Sum
+        $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedModelCalls } | Measure-Object -Sum).Sum
+        (Format-Count $calls), ('{0} failed' -f (Format-Count $failed))
+    }
+    & $card 'consumption' 'Tool calls' 'Home' {
+        param($rows)
+        $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ToolCalls } | Measure-Object -Sum).Sum
+        $mcp = ($rows | ForEach-Object { ConvertTo-Number $_.McpToolCalls } | Measure-Object -Sum).Sum
+        $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedToolCalls } | Measure-Object -Sum).Sum
+        (Format-Count $calls), ('{0} to MCP servers, {1} failed' -f (Format-Count $mcp), (Format-Count $failed))
+    }
+    & $card 'inventory' 'Agents' 'Home' {
+        param($rows)
+        $agents = @($rows | Where-Object { $_.AgentName -and $_.AgentName -ne 'Unresolved agent user' })
+        $risky = @($agents | Where-Object { (ConvertTo-ListText $_.ActiveRiskIndicators) -ne '' })
+        (Format-Count $agents.Count), ('{0} with an active risk indicator' -f $risky.Count)
+    }
+    & $card 'mcpClients' 'MCP and API clients' 'Coverage' {
+        param($rows)
+        $users = @($rows | Select-Object -ExpandProperty User -ErrorAction SilentlyContinue | Select-Object -Unique)
+        $apps = @($rows | Select-Object -ExpandProperty Application -ErrorAction SilentlyContinue | Select-Object -Unique)
+        (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' }))
+    }
+    & $card 'policyChanges' 'Changes made by agents' 'Home' {
+        param($rows)
+        (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents'
+    }
+}
+
+# Permission rows for the Coverage page, from what the sign-in holds.
+function Get-PermissionRows {
+    param([string[]]$Granted)
+    $uses = [ordered]@{
+        'ThreatHunting.Read.All'  = 'Every hunting query: sessions, timelines, tools, consumption'
+        'Perception.Read.All'     = 'Session records, inputs, agent runs, output files, agent outcomes'
+        'Application.Read.All'    = 'Agent identities, owners and sponsors'
+        'User.Read.All'           = 'Agent users and their sponsors'
+        'AuditLog.Read.All'       = 'Entra sign-ins and directory audits for each agent'
+        'AuditLogsQuery.Read.All' = 'Purview audit search (also needs an audit role)'
+    }
+    foreach ($k in $uses.Keys) {
+        [pscustomobject][ordered]@{ Area = 'Permission'; Check = $k; Status = $(if ($Granted -contains $k) { 'Available' } else { 'Not consented' }); Detail = $uses[$k] }
+    }
+}
+
+# Live checks for the Coverage page: which records arrive and which sources answer. Runs as background work.
+function Get-CoverageProbeRows {
+    $count = {
+        param([string]$Text)
+        $r = @(Invoke-HuntingQuery -Text $Text)
+        if ($r) { ConvertTo-Number ($r[0].PSObject.Properties | Select-Object -First 1).Value } else { 0 }
+    }
+    $probe = {
+        param([string]$Area, [string]$Check, [scriptblock]$Test)
+        try { $detail = & $Test; [pscustomobject][ordered]@{ Area = $Area; Check = $Check; Status = 'Available'; Detail = "$detail" } }
+        catch {
+            $m = "$($_.Exception.Message)"
+            $status = if ($m -match 'Failed to resolve table|could not be resolved|not available') { 'Not connected' } elseif ($m -match 'Forbidden|403|Authorization|denied') { 'No access' } else { 'Failed' }
+            [pscustomobject][ordered]@{ Area = $Area; Check = $Check; Status = $status; Detail = $m.Split("`n")[0] }
+        }
+    }
+    & $probe 'Records' 'Agent 365 observability' { '{0:N0} Perception records in the last day' -f (& $count 'CloudAppEvents | where Timestamp > ago(1d) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput") | where coalesce(tostring(RawEventData.TargetAgentName), tostring(RawEventData.AgentName)) startswith "Global.Microsoft.Defender." | count') }
+    & $probe 'Records' 'Agent tool runs (audit)' { '{0:N0} tool runs by agent users in the last day' -f (& $count 'CloudAppEvents | where Timestamp > ago(1d) and ActionType == "SentinelAIToolRunCompleted" | where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-" | count') }
+    & $probe 'Records' 'Graph requests (GraphAPIAuditEvents)' { '{0:N0} requests in the last day' -f (& $count 'GraphAPIAuditEvents | where Timestamp > ago(1d) | count') }
+    & $probe 'Records' 'Entra sign-ins (EntraIdSignInEvents)' { '{0:N0} sign-ins in the last day' -f (& $count 'EntraIdSignInEvents | where Timestamp > ago(1d) | count') }
+    foreach ($t in 'AuditLogs', 'IntuneAuditLogs', 'MicrosoftGraphActivityLogs') {
+        $table = $t
+        & $probe 'Workspace table' $table { '{0:N0} records in the last day' -f (& $count "$table | where TimeGenerated > ago(1d) | count") }
+    }
+    if (Get-ScopeSkipReason 'Perception.Read.All') {
+        [pscustomobject][ordered]@{ Area = 'API'; Check = 'Perception sessions API'; Status = 'Not consented'; Detail = 'Perception.Read.All is not consented, so session records, agent runs and output files are not available' }
+    } else {
+        & $probe 'API' 'Perception sessions API' { $null = Invoke-Graph -Uri "$script:GraphBeta/security/agenticSecurity/sessions?`$top=1"; 'Answers' }
+    }
+    if (Get-ScopeSkipReason 'AuditLog.Read.All') {
+        [pscustomobject][ordered]@{ Area = 'API'; Check = 'Entra sign-in and audit logs'; Status = 'Not consented'; Detail = 'AuditLog.Read.All is not consented' }
+    } else {
+        & $probe 'API' 'Entra sign-in and audit logs' { $null = Invoke-Graph -Uri "$script:GraphBeta/auditLogs/signIns?`$top=1"; 'Answers' }
+    }
+}
+
+# One session's record from the sessions API, as Field and Value rows for the Summary tab.
+function Get-SessionRecordRows {
+    param([string]$SessionId)
+    $reason = Get-ScopeSkipReason 'Perception.Read.All'
+    if ($reason) { return @([pscustomobject]@{ Field = 'Session record'; Value = $reason }) }
+    $record = Invoke-Graph -Uri "$script:GraphBeta/security/agenticSecurity/sessions/$SessionId"
+    $detail = Get-SessionDetail -SessionRecord $record
+    foreach ($p in $detail.Row.PSObject.Properties) { [pscustomobject]@{ Field = $p.Name; Value = "$($p.Value)" } }
+    foreach ($r in $detail.Runs) { [pscustomobject]@{ Field = "Agent run: $($r.AgentName)"; Value = "$($r.Status) $($r.StatusDetail), $($r.DurationMs) ms" } }
+}
+
+# An evidence pack made from the console: the same collection the command line runs.
+function Invoke-ConsolePack {
+    param([string]$Mode, [string]$SessionId, [int]$Days = 7, [string]$Folder)
+    $script:Sources = New-Object 'System.Collections.Generic.List[object]'
+    $script:LastPack = ''
+    $started = Get-Date
+    $stamp = '{0:yyyyMMdd-HHmmss}' -f $started
+    # The collection functions read these as the command line's parameters. Set here, they are the nearest ones those functions see.
+    $Skip = @(); $NoOutputs = $false; $Zip = $false
+    $AuditDays = $Days; $AgentName = ''; $IncludeToolRunsFromAudit = $false; $DownloadOutputs = $false; $RateCard = ''
+    $MaxSessions = 500; $MaxSignInsPerAgent = 2000
+    $null = $Skip, $NoOutputs, $Zip, $AuditDays, $AgentName, $IncludeToolRunsFromAudit, $DownloadOutputs, $RateCard, $MaxSessions, $MaxSignInsPerAgent
+    if ($Mode -eq 'Session') {
+        $script:PackDir = New-PackFolder -Requested $Folder -Name "session-$SessionId-$stamp"
+        Invoke-SessionCollect -SessionId $SessionId
+        Complete-Pack -Mode 'Session' -Parameters @{ SessionId = $SessionId; Source = 'console' } -Started $started -Note ''
+    } else {
+        $script:PackDir = New-PackFolder -Requested $Folder -Name "collect-$stamp"
+        $null = Invoke-Collect
+        Complete-Pack -Mode 'Collect' -Parameters @{ Days = $Days; Source = 'console' } -Started $started -Note ''
+    }
+    [pscustomobject]@{ Path = $script:LastPack; Sources = $script:Sources.ToArray() }
+}
+
+# Rows of a grid that match a search: any cell containing the text, in any case.
+function Select-MatchingRows {
+    param([object[]]$Rows, [string]$Text, [string]$Column, [string]$Value)
+    $out = @($Rows)
+    if ($Column -and $Value -and $Value -ne 'All') { $out = @($out | Where-Object { "$($_.$Column)" -eq $Value }) }
+    if ($Text) { $out = @($out | Where-Object { $r = $_; @($r.PSObject.Properties | Where-Object { "$($_.Value)" -like "*$Text*" }).Count -gt 0 }) }
+    $out
+}
+
+# ---------------------------------------------------------------------------------------------
+# Console: background work. A query can take a minute; the window keeps working while it runs. Each piece of work runs on its own
+# thread with this script's functions and the signed-in user's token, and a timer on the window hands its result back.
+# ---------------------------------------------------------------------------------------------
+$script:Work = New-Object 'System.Collections.Generic.List[object]'
+
+function Get-GraphAccessToken {
+    if ($script:TokenCache -and ((Get-Date) - $script:TokenCache.At).TotalMinutes -lt 20) { return $script:TokenCache.Token }
+    $response = Invoke-MgGraphRequest -Method GET -Uri "$script:GraphV1/organization?`$select=id" -OutputType HttpResponseMessage -SkipHttpErrorCheck
+    $token = "$($response.RequestMessage.Headers.Authorization.Parameter)"
+    if (-not $token) { throw 'No access token could be read from the sign-in. Sign in again with -SignIn.' }
+    $script:TokenCache = @{ Token = $token; At = Get-Date }
+    $token
+}
+
+function Start-ConsoleWork {
+    param([string]$Label, [string]$Command, [hashtable]$Arguments = @{}, [scriptblock]$OnDone, [object]$Context)
+    $state = @{ MissingScopes = @($script:MissingScopes); ContextInfo = $script:ContextInfo }
+    $path = $script:ScriptPath
+    $token = Get-GraphAccessToken
+    $job = Start-ThreadJob -ScriptBlock {
+        . $using:path
+        $script:AccessToken = $using:token
+        $shared = $using:state
+        foreach ($k in $shared.Keys) { Set-Variable -Name $k -Value $shared[$k] -Scope Script }
+        $splat = $using:Arguments
+        & $using:Command @splat
+    }
+    $script:Work.Add([pscustomobject]@{ Label = $Label; Job = $job; OnDone = $OnDone; Context = $Context; Started = Get-Date })
+    Update-WorkStatus
+}
+
+function Update-ConsoleWork {
+    foreach ($w in $script:Work.ToArray()) {
+        if ($w.Job.State -notin 'Completed', 'Failed', 'Stopped') { continue }
+        $out = $null; $err = ''
+        try { $out = @(Receive-Job -Job $w.Job -ErrorAction Stop) } catch { $err = "$($_.Exception.Message)" }
+        if (-not $err -and $w.Job.State -eq 'Failed') { $err = "$($w.Job.ChildJobs[0].JobStateInfo.Reason.Message)" }
+        Remove-Job -Job $w.Job -Force
+        [void]$script:Work.Remove($w)
+        try { & $w.OnDone $out $err $w.Context } catch { Set-ConsoleStatus "Could not show $($w.Label): $($_.Exception.Message)" }
+    }
+    Update-WorkStatus
+}
+
+function Update-WorkStatus {
+    if (-not $script:Ui) { return }
+    $running = @($script:Work | ForEach-Object { $_.Label })
+    $script:Ui.WorkText.Text = if ($running) { 'Working: ' + ($running -join ', ') } else { 'Ready' }
+}
+
+function Set-ConsoleStatus {
+    param([string]$Text)
+    if ($script:Ui) { $script:Ui.StatusText.Text = $Text }
+}
+
+# ---------------------------------------------------------------------------------------------
+# Console: window. Same layout and theme as Agent 365 Bulk Actions: navigation on the left, one page at a time on the right.
+# ---------------------------------------------------------------------------------------------
+$script:ConsoleStyles = @'
+    <SolidColorBrush x:Key="Ink" Color="#1F2937"/>
+    <SolidColorBrush x:Key="Muted" Color="#6B7280"/>
+    <SolidColorBrush x:Key="Line" Color="#E5E7EB"/>
+    <Style x:Key="Btn" TargetType="Button">
+      <Setter Property="Foreground" Value="#1F2937"/><Setter Property="Background" Value="White"/><Setter Property="BorderBrush" Value="#D1D5DB"/>
+      <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,7"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Margin" Value="0,0,8,0"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.88"/></Trigger>
+              <Trigger Property="IsPressed" Value="True"><Setter TargetName="bd" Property="Opacity" Value="0.72"/></Trigger>
+              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="bd" Property="Opacity" Value="0.4"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource Btn}">
+      <Setter Property="Background" Value="#0F6CBD"/><Setter Property="BorderBrush" Value="#0F6CBD"/><Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="Nav" TargetType="RadioButton">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="Margin" Value="8,2"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RadioButton">
+            <Border x:Name="bd" Background="Transparent" CornerRadius="6" Padding="14,9">
+              <TextBlock x:Name="tx" Text="{TemplateBinding Content}" Foreground="#374151" FontWeight="SemiBold"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="bd" Property="Background" Value="#ECEEF1"/></Trigger>
+              <Trigger Property="IsChecked" Value="True"><Setter TargetName="bd" Property="Background" Value="White"/><Setter TargetName="tx" Property="Foreground" Value="#0F6CBD"/></Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style TargetType="TextBox"><Setter Property="Padding" Value="8,6"/><Setter Property="BorderBrush" Value="#D1D5DB"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+    <Style TargetType="ComboBox"><Setter Property="Padding" Value="8,5"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+    <Style TargetType="DataGrid">
+      <Setter Property="IsReadOnly" Value="True"/><Setter Property="AutoGenerateColumns" Value="True"/><Setter Property="HeadersVisibility" Value="Column"/>
+      <Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HorizontalGridLinesBrush" Value="#EEF0F3"/><Setter Property="BorderBrush" Value="#E5E7EB"/>
+      <Setter Property="Background" Value="White"/><Setter Property="RowHeight" Value="28"/><Setter Property="CanUserAddRows" Value="False"/>
+      <Setter Property="SelectionMode" Value="Single"/><Setter Property="EnableRowVirtualization" Value="True"/>
+    </Style>
+'@
+
+$script:MainXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Perception Audit Console" Width="1440" Height="860" MinWidth="1100" MinHeight="600" WindowStartupLocation="CenterScreen"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel>
+    <Border DockPanel.Dock="Top" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,0,0,1" Padding="20,12">
+      <DockPanel>
+        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="Period" Foreground="#6B7280" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <ComboBox x:Name="Period" Width="120" Margin="0,0,12,0" SelectedIndex="1">
+            <ComboBoxItem Content="Last 1 day" Tag="1"/><ComboBoxItem Content="Last 7 days" Tag="7"/><ComboBoxItem Content="Last 14 days" Tag="14"/><ComboBoxItem Content="Last 30 days" Tag="30"/>
+          </ComboBox>
+          <Button x:Name="Refresh" Content="Refresh" Style="{StaticResource Btn}"/>
+          <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="Perception Audit Console" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="16,4,0,0"/>
+        </StackPanel>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="20,6">
+      <DockPanel>
+        <TextBlock x:Name="WorkText" DockPanel.Dock="Right" Foreground="#6B7280"/>
+        <TextBlock x:Name="StatusText" Foreground="#6B7280" TextTrimming="CharacterEllipsis"/>
+      </DockPanel>
+    </Border>
+    <Border DockPanel.Dock="Left" Width="200" Background="#F3F4F6" BorderBrush="#E5E7EB" BorderThickness="0,0,1,0" Padding="0,12">
+      <StackPanel>
+        <RadioButton x:Name="NavHome" Content="Home" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
+        <RadioButton x:Name="NavSessions" Content="Sessions" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavCoverage" Content="Coverage" GroupName="nav" Style="{StaticResource Nav}"/>
+      </StackPanel>
+    </Border>
+    <Grid Margin="20,16,20,12">
+      <DockPanel x:Name="PageHome">
+        <TextBlock DockPanel.Dock="Top" Text="Home" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What Perception agents did in the period, from Agent 365 observability, tool runs, sign-ins and audit records. Select a card to open the page behind it."/>
+        <WrapPanel x:Name="Cards" DockPanel.Dock="Top" Margin="0,0,0,12"/>
+        <TextBlock DockPanel.Dock="Top" Text="Work per agent" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,4,0,8"/>
+        <DataGrid x:Name="AgentWork"/>
+      </DockPanel>
+      <DockPanel x:Name="PageSessions" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Sessions" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records. Double-click a session for its timeline, tools and evidence pack."/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="OpenSession" Content="Details..." Style="{StaticResource Btn}"/>
+            <Button x:Name="OpenDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+            <Button x:Name="ExportSessions" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBox x:Name="SessionSearch" Width="280" Margin="0,0,10,0" ToolTip="Search every column"/>
+            <ComboBox x:Name="SessionInitiation" Width="260" SelectedIndex="0">
+              <ComboBoxItem Content="All"/><ComboBoxItem Content="Started by a user"/><ComboBoxItem Content="Automated or started by another agent"/>
+            </ComboBox>
+            <TextBlock x:Name="SessionCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+        </DockPanel>
+        <DataGrid x:Name="SessionGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageCoverage" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Coverage" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Which sources this sign-in can read, which records arrive, and what no API exposes."/>
+        <StackPanel DockPanel.Dock="Bottom" Margin="0,12,0,0">
+          <TextBlock Text="Not collected, because no API exposes it" FontSize="15" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,6"/>
+          <ItemsControl x:Name="NotCollected"/>
+        </StackPanel>
+        <DataGrid x:Name="CoverageGrid"/>
+      </DockPanel>
+    </Grid>
+  </DockPanel>
+</Window>
+'@
+
+$script:SessionXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Session" Width="1300" Height="800" MinWidth="900" MinHeight="500" WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+        <Button x:Name="Defender" Content="Open in Defender" Style="{StaticResource Btn}"/>
+        <Button x:Name="ExportTimeline" Content="Export timeline" Style="{StaticResource Btn}"/>
+        <Button x:Name="Pack" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
+      </StackPanel>
+      <StackPanel>
+        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+        <TextBlock x:Name="SubHeading" Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </DockPanel>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <TabControl x:Name="Tabs" Background="White">
+      <TabItem Header="Summary"><DataGrid x:Name="SummaryGrid" Margin="8"/></TabItem>
+      <TabItem Header="Timeline">
+        <DockPanel Margin="8">
+          <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+            <TextBox x:Name="TimelineSearch" Width="280" Margin="0,0,10,0" ToolTip="Search every column"/>
+            <ComboBox x:Name="TimelineSource" Width="260"/>
+            <TextBlock x:Name="TimelineCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+          <DataGrid x:Name="TimelineGrid"/>
+        </DockPanel>
+      </TabItem>
+      <TabItem Header="Tools"><DataGrid x:Name="ToolsGrid" Margin="8"/></TabItem>
+    </TabControl>
+  </DockPanel>
+</Window>
+'@
+
+function New-ConsoleWindow {
+    param([string]$Xaml)
+    [Windows.Markup.XamlReader]::Parse($Xaml.Replace('STYLES', $script:ConsoleStyles))
+}
+
+# Every named element of a window, by name.
+function Get-NamedElements {
+    param([object]$Window, [string]$Xaml)
+    $names = @{}
+    foreach ($m in [regex]::Matches($Xaml, 'x:Name="([^"]+)"')) { $names[$m.Groups[1].Value] = $Window.FindName($m.Groups[1].Value) }
+    $names
+}
+
+function Get-PeriodDays {
+    [int]$script:Ui.Period.SelectedItem.Tag
+}
+
+function Open-Url {
+    param([string]$Url)
+    Start-Process $Url
+}
+
+function Save-GridRows {
+    param([object[]]$Rows, [string]$Name)
+    if (-not $Rows) { Set-ConsoleStatus 'Nothing to export.'; return }
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.FileName = $Name
+    $dialog.Filter = 'CSV (*.csv)|*.csv|JSON (*.json)|*.json'
+    if ($dialog.ShowDialog()) { Export-Rows -Rows $Rows -Path $dialog.FileName; Set-ConsoleStatus "Exported $($Rows.Count) rows to $($dialog.FileName)" }
+}
+
+function Show-HomeCards {
+    $panel = $script:Ui.Cards
+    $panel.Children.Clear()
+    foreach ($c in Get-HomeCards -Data $script:Data -Errors $script:DataErrors) {
+        $border = New-Object Windows.Controls.Border -Property @{ Background = 'White'; BorderBrush = '#E5E7EB'; BorderThickness = 1; CornerRadius = 8; Padding = 14; Margin = '0,0,12,12'; Width = 250; Cursor = 'Hand'; Tag = $c.Target }
+        $stack = New-Object Windows.Controls.StackPanel
+        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Title; Foreground = '#6B7280'; FontWeight = 'SemiBold' })) | Out-Null
+        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Value; FontSize = 26; FontWeight = 'SemiBold'; Foreground = '#1F2937'; Margin = '0,4,0,2' })) | Out-Null
+        $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Note; Foreground = '#6B7280'; TextWrapping = 'Wrap' })) | Out-Null
+        $border.Child = $stack
+        $border.Add_MouseLeftButtonUp({ param($s) Select-ConsolePage $s.Tag })
+        $panel.Children.Add($border) | Out-Null
+    }
+}
+
+function Select-ConsolePage {
+    param([string]$Name)
+    foreach ($p in 'Home', 'Sessions', 'Coverage') {
+        $script:Ui["Page$p"].Visibility = if ($p -eq $Name) { 'Visible' } else { 'Collapsed' }
+        if ($p -eq $Name -and -not $script:Ui["Nav$p"].IsChecked) { $script:Ui["Nav$p"].IsChecked = $true }
+    }
+}
+
+function Show-SessionList {
+    $kind = "$($script:Ui.SessionInitiation.SelectedItem.Content)"
+    $rows = @(Select-MatchingRows -Rows $script:SessionRows -Text $script:Ui.SessionSearch.Text -Column 'Initiation' -Value $kind)
+    $script:Ui.SessionGrid.ItemsSource = $rows
+    $script:Ui.SessionCount.Text = '{0:N0} of {1:N0} sessions' -f $rows.Count, @($script:SessionRows).Count
+}
+
+# Read the period's data again: each query runs on its own, and the cards and grids fill in as each one returns.
+function Start-ConsoleRefresh {
+    $days = Get-PeriodDays
+    $script:Data = @{}; $script:DataErrors = @{}
+    $script:SessionRows = @()
+    Show-HomeCards
+    Show-SessionList
+    $script:Ui.AgentWork.ItemsSource = $null
+    $onData = {
+        param($out, $err, $ctx)
+        if ($err) { $script:DataErrors[$ctx] = $err } else { $script:Data[$ctx] = @($out) }
+        if ($ctx -eq 'sessions' -and -not $err) { $script:SessionRows = @(ConvertTo-SessionListRow @($out)); Show-SessionList }
+        if ($ctx -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
+        Show-HomeCards
+    }
+    $queries = [ordered]@{ sessions = 'perception-sessions'; consumption = 'perception-consumption'; inventory = 'perception-agent-inventory'; mcpClients = 'perception-mcp-clients'; policyChanges = 'perception-agent-policy-changes' }
+    foreach ($k in $queries.Keys) {
+        Start-ConsoleWork -Label $k -Command 'Invoke-NamedQuery' -Arguments @{ Name = $queries[$k]; Parameters = @{ window = "${days}d" } } -OnDone $onData -Context $k
+    }
+    Set-ConsoleStatus ("Reading the last {0} days. Times are UTC." -f $days)
+}
+
+function Start-CoverageCheck {
+    $script:CoverageRows = @(Get-PermissionRows -Granted $script:GrantedScopes)
+    $script:Ui.CoverageGrid.ItemsSource = $script:CoverageRows
+    Start-ConsoleWork -Label 'coverage' -Command 'Get-CoverageProbeRows' -OnDone {
+        param($out, $err)
+        if ($err) { Set-ConsoleStatus "Coverage check failed: $err"; return }
+        $script:CoverageRows = @($script:CoverageRows) + @($out)
+        $script:Ui.CoverageGrid.ItemsSource = $script:CoverageRows
+    }
+}
+
+function Start-PackWork {
+    param([string]$Mode, [string]$SessionId)
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Where to save the evidence pack. It holds tenant data.'
+    if ($dialog.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $days = Get-PeriodDays
+    $name = if ($Mode -eq 'Session') { "session-$SessionId" } else { "collect-$days-days" }
+    $folder = Join-Path $dialog.SelectedPath ("{0}-{1:yyyyMMdd-HHmmss}" -f $name, (Get-Date))
+    Start-ConsoleWork -Label "evidence pack ($name)" -Command 'Invoke-ConsolePack' -Arguments @{ Mode = $Mode; SessionId = $SessionId; Days = $days; Folder = $folder } -Context $folder -OnDone {
+        param($out, $err, $ctx)
+        if ($err) { [Windows.MessageBox]::Show("The evidence pack could not be completed: $err", 'Perception Audit Console', 'OK', 'Warning') | Out-Null; return }
+        $result = @($out)[-1]
+        $failed = @($result.Sources | Where-Object { $_.Status -in 'failed', 'skipped', 'partial' })
+        $text = "Saved to $($result.Path)`n`n{0} sources, {1} not complete. The manifest lists each with the reason.`n`nOpen the folder?" -f @($result.Sources).Count, $failed.Count
+        if ([Windows.MessageBox]::Show($text, 'Evidence pack', 'YesNo', 'Information') -eq 'Yes') { Start-Process explorer.exe $result.Path }
+    }
+}
+
+function Show-SessionWindow {
+    param([object]$Row)
+    if (-not $Row) { return }
+    $win = New-ConsoleWindow $script:SessionXaml
+    $d = Get-NamedElements -Window $win -Xaml $script:SessionXaml
+    $d['Window'] = $win; $d['SessionId'] = $Row.SessionId; $d['Timeline'] = @()
+    $win.Tag = $d
+    $win.Owner = $script:Ui.Window
+    $win.Title = "Session $($Row.SessionId)"
+    $d.Heading.Text = "Session $($Row.SessionId)"
+    $d.SubHeading.Text = "Started $($Row.Started) UTC, $($Row.Minutes) minutes. $(if ($Row.StartedBy) { "Started by $($Row.StartedBy)." } else { 'Started by an agent or automation.' }) Agents: $($Row.Agents)."
+    $d.Note.Text = 'Times are UTC. Only the Agent 365 records carry the session id; tool runs, Graph requests and sign-ins are tied to the session by agent and time, so a concurrent session of the same agent also appears.'
+    $d.SummaryGrid.ItemsSource = @($Row.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = "$($_.Value)" } })
+    $d.Defender.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Open-Url "https://security.microsoft.com/perception/session/$($x.SessionId)" })
+    $d.Pack.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Start-PackWork -Mode 'Session' -SessionId $x.SessionId })
+    $d.ExportTimeline.Add_Click({ param($s) $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows $x.Timeline -Name "timeline-$($x.SessionId).csv" })
+    $filter = {
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $rows = @(Select-MatchingRows -Rows $x.Timeline -Text $x.TimelineSearch.Text -Column 'Source' -Value "$($x.TimelineSource.SelectedItem)")
+        $x.TimelineGrid.ItemsSource = $rows
+        $x.TimelineCount.Text = '{0:N0} of {1:N0} events' -f $rows.Count, @($x.Timeline).Count
+    }
+    $d.TimelineSearch.Add_TextChanged($filter)
+    $d.TimelineSource.Add_SelectionChanged($filter)
+    $win.Show()
+
+    $days = [Math]::Min(30, [Math]::Max(1, [int][Math]::Ceiling(((Get-Date).ToUniversalTime() - ([datetime]"$($Row.Started)").ToUniversalTime()).TotalDays) + 1))
+    $d.TimelineCount.Text = 'Loading the timeline...'
+    Start-ConsoleWork -Label 'timeline' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-session-trail'; Parameters = @{ sessionId = $Row.SessionId; window = "${days}d" } } -Context $d -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.TimelineCount.Text = "The timeline could not be read: $err"; return }
+        $x.Timeline = @($out)
+        $sources = @('All') + @($x.Timeline | Select-Object -ExpandProperty Source -Unique | Sort-Object)
+        $x.TimelineSource.ItemsSource = $sources
+        $x.TimelineSource.SelectedIndex = 0
+        $x.TimelineGrid.ItemsSource = $x.Timeline
+        $x.TimelineCount.Text = '{0:N0} events' -f $x.Timeline.Count
+    }
+    Start-ConsoleWork -Label 'tools' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-session-tools'; Parameters = @{ sessionId = $Row.SessionId; window = "${days}d" } } -Context $d -OnDone {
+        param($out, $err, $x)
+        $x.ToolsGrid.ItemsSource = if ($err) { @([pscustomobject]@{ Error = $err }) } else { @($out) }
+    }
+    Start-ConsoleWork -Label 'session record' -Command 'Get-SessionRecordRows' -Arguments @{ SessionId = $Row.SessionId } -Context $d -OnDone {
+        param($out, $err, $x)
+        $extra = if ($err) { @([pscustomobject]@{ Field = 'Session record'; Value = "Not available: $err" }) } else { @($out) }
+        $x.SummaryGrid.ItemsSource = @($x.SummaryGrid.ItemsSource) + $extra
+    }
+}
+
+function Show-Console {
+    param([object]$Context)
+    if (-not $IsWindows) { throw 'The console needs Windows. Use -Collect or -Session on other systems.' }
+    if ([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') { throw 'The console needs a single-threaded apartment: start it with Start-Console.cmd, or pwsh -STA -File .\Perception-Audit-Console.ps1 -Gui.' }
+    Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Windows.Forms
+    $script:ContextInfo = [pscustomobject]@{ Account = [string]$Context.Account; TenantId = [string]$Context.TenantId }
+    $script:GrantedScopes = @($Context.Scopes)
+    $script:Data = @{}; $script:DataErrors = @{}; $script:SessionRows = @()
+    $null = Get-GraphAccessToken
+
+    $win = New-ConsoleWindow $script:MainXaml
+    $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml
+    $script:Ui['Window'] = $win
+    $script:Ui.Account.Text = "$($Context.Account), tenant $($Context.TenantId)"
+    $script:Ui.NotCollected.ItemsSource = @($script:NotCollected | ForEach-Object { "- $_" })
+
+    $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
+    $script:Ui.NavSessions.Add_Checked({ Select-ConsolePage 'Sessions' })
+    $script:Ui.NavCoverage.Add_Checked({ Select-ConsolePage 'Coverage' })
+    $script:Ui.Refresh.Add_Click({ Start-ConsoleRefresh; Start-CoverageCheck })
+    $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
+    $script:Ui.PackPeriod.Add_Click({ Start-PackWork -Mode 'Collect' })
+    $script:Ui.SessionSearch.Add_TextChanged({ Show-SessionList })
+    $script:Ui.SessionInitiation.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Show-SessionList } })
+    $script:Ui.SessionGrid.Add_MouseDoubleClick({ Show-SessionWindow $script:Ui.SessionGrid.SelectedItem })
+    $script:Ui.OpenSession.Add_Click({ Show-SessionWindow $script:Ui.SessionGrid.SelectedItem })
+    $script:Ui.OpenDefender.Add_Click({ $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } })
+    $script:Ui.ExportSessions.Add_Click({ Save-GridRows -Rows @($script:Ui.SessionGrid.ItemsSource) -Name 'perception-sessions.csv' })
+
+    $timer = New-Object Windows.Threading.DispatcherTimer
+    $timer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $timer.Add_Tick({ Update-ConsoleWork })
+    $timer.Start()
+    $win.Add_Loaded({ Start-ConsoleRefresh; Start-CoverageCheck })
+    $win.Add_Closed({ foreach ($w in $script:Work.ToArray()) { Stop-Job -Job $w.Job -ErrorAction SilentlyContinue; Remove-Job -Job $w.Job -Force -ErrorAction SilentlyContinue } })
+    if ($script:UpdateAvailable) { Set-ConsoleStatus "This copy is not the latest version. Get the latest: $script:LatestPage" }
+    $null = $win.ShowDialog()
+    $timer.Stop()
 }
 
 if ($script:LoadOnly) { return }
@@ -1120,7 +1803,8 @@ if ($PSCmdlet.ParameterSetName -eq 'Collect' -and -not $AuditDays) { $AuditDays 
 if ($RateCard) { $null = Read-RateCard $RateCard }
 $Skip = Resolve-SkipList $Skip
 
-if (Test-UpdateAvailable) { Write-Host "This copy is not the latest version of the tool. Get the latest: $script:LatestPage" -ForegroundColor Yellow }
+$script:UpdateAvailable = Test-UpdateAvailable
+if ($script:UpdateAvailable) { Write-Host "This copy is not the latest version of the tool. Get the latest: $script:LatestPage" -ForegroundColor Yellow }
 
 $mode = $PSCmdlet.ParameterSetName
 $scopes = Get-RequiredScope -Mode $mode -Skip $Skip -IncludeAudit:($mode -eq 'Collect')
@@ -1135,6 +1819,11 @@ catch {
     Connect-GraphSession -Connect $connect -DeviceCode:$DeviceCode -Fresh:($mode -eq 'SignIn')
 }
 $context = Get-MgContext
+if ($mode -eq 'Gui') {
+    $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode 'SignIn') -Granted @($context.Scopes)
+    Show-Console -Context $context
+    return
+}
 $script:MissingScopes = Get-MissingScope -Requested (Get-RequiredScope -Mode $mode -Skip $Skip -IncludeAudit:($mode -eq 'Collect')) -Granted @($context.Scopes)
 Write-Host "Signed in as $($context.Account) to tenant $($context.TenantId)" -ForegroundColor DarkGray
 if ($script:MissingScopes) { Write-Host ("Not consented, so the sources that need them are skipped: {0}" -f ($script:MissingScopes -join ', ')) -ForegroundColor Yellow }

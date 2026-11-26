@@ -295,3 +295,74 @@ Describe 'Consent' {
         $script:MissingScopes = @()
     }
 }
+
+Describe 'Console data' {
+    It 'turns a JSON list cell into plain text' {
+        ConvertTo-ListText '["Main Agent","Recon Agent"]' | Should -Be 'Main Agent, Recon Agent'
+        ConvertTo-ListText '' | Should -Be ''
+        ConvertTo-ListText 'plain' | Should -Be 'plain'
+    }
+    It 'shortens large counts' {
+        Format-Count 950 | Should -Be '950'
+        Format-Count 50915 | Should -Be '50.9k'
+        Format-Count 2500000 | Should -Be '2.5M'
+    }
+    It 'builds session list rows newest first with numbers' {
+        $rows = @(
+            [pscustomobject]@{ Started = '2026-11-25T10:00:00.000Z'; DurationMinutes = '5'; StartedBy = '["a@x"]'; Initiation = 'Started by a user'; Agents = '["Main Agent"]'; ToolCalls = '3'; McpToolCalls = 1; SkillCalls = 0; FailedToolCalls = 0; ModelCalls = 7; OutputMessages = 1; SessionId = 's1' }
+            [pscustomobject]@{ Started = '2026-11-26T10:00:00.000Z'; DurationMinutes = 2; StartedBy = '[]'; Initiation = 'Automated or started by another agent'; Agents = '["Recon Agent"]'; ToolCalls = 1; McpToolCalls = 0; SkillCalls = 0; FailedToolCalls = 0; ModelCalls = 2; OutputMessages = 0; SessionId = 's2' }
+        )
+        $list = @(ConvertTo-SessionListRow $rows)
+        $list.SessionId | Should -Be @('s2', 's1')
+        $list[1].StartedBy | Should -Be 'a@x'
+        $list[1].ToolCalls | Should -Be 3
+        $list[0].StartedBy | Should -Be ''
+    }
+    It 'sums the work per agent across days' {
+        $c = @(
+            [pscustomobject]@{ Day = 'd1'; Agent = 'Recon Agent'; Sessions = 2; ModelCalls = 10; ToolCalls = 5; McpToolCalls = 1; FailedToolCalls = 0; OutputMessages = 1; ActiveMinutes = 3 }
+            [pscustomobject]@{ Day = 'd2'; Agent = 'Recon Agent'; Sessions = 1; ModelCalls = 4; ToolCalls = 2; McpToolCalls = 0; FailedToolCalls = 1; OutputMessages = 0; ActiveMinutes = 2 }
+        )
+        $r = @(Get-AgentWorkRows $c)[0]
+        $r.Days | Should -Be 2
+        $r.ModelCalls | Should -Be 14
+        $r.FailedTools | Should -Be 1
+    }
+    It 'shows cards as loading, failed, or filled' {
+        $cards = @(Get-HomeCards -Data @{ sessions = @([pscustomobject]@{ StartedBy = '["a@x"]' }, [pscustomobject]@{ StartedBy = '[]' }) } -Errors @{ policyChanges = 'AuditLogs is not available' })
+        ($cards | Where-Object Title -eq 'Sessions').Value | Should -Be '2'
+        ($cards | Where-Object Title -eq 'Sessions').Note | Should -Match '1 started by a person, 1 by an agent'
+        ($cards | Where-Object Title -eq 'Model calls').Note | Should -Be 'Loading'
+        ($cards | Where-Object Title -eq 'Changes made by agents').Note | Should -Match 'AuditLogs is not available'
+    }
+    It 'reports each permission as available or not consented' {
+        $rows = @(Get-PermissionRows -Granted 'ThreatHunting.Read.All')
+        ($rows | Where-Object Check -eq 'ThreatHunting.Read.All').Status | Should -Be 'Available'
+        ($rows | Where-Object Check -eq 'Perception.Read.All').Status | Should -Be 'Not consented'
+    }
+    It 'filters rows by column value and by text in any column' {
+        $rows = @([pscustomobject]@{ Source = 'Sign-in'; Action = 'Token for Graph' }, [pscustomobject]@{ Source = 'Tool run'; Action = 'Run query' })
+        @(Select-MatchingRows -Rows $rows -Column 'Source' -Value 'Tool run').Count | Should -Be 1
+        @(Select-MatchingRows -Rows $rows -Text 'graph' -Column 'Source' -Value 'All').Count | Should -Be 1
+        @(Select-MatchingRows -Rows $rows -Text '').Count | Should -Be 2
+    }
+    It 'asks only for hunting when the console signs in' {
+        Get-RequiredScope -Mode 'Gui' | Should -Be @('ThreatHunting.Read.All')
+    }
+}
+
+Describe 'Console windows' {
+    It 'defines well-formed windows once the styles are in' {
+        foreach ($x in $script:MainXaml, $script:SessionXaml) {
+            { [xml]($x.Replace('STYLES', $script:ConsoleStyles)) } | Should -Not -Throw
+        }
+    }
+    It 'names every element the code uses' {
+        $code = Get-Content -Raw (Join-Path $PSScriptRoot '..\Perception-Audit-Console.ps1')
+        $main = [regex]::Matches($script:MainXaml, 'x:Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+        $used = [regex]::Matches($code, '\$script:Ui\.(\w+)') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique | Where-Object { $_ -ne 'Window' }
+        foreach ($u in $used) { $main | Should -Contain $u }
+        $session = [regex]::Matches($script:SessionXaml, 'x:Name="([^"]+)"') | ForEach-Object { $_.Groups[1].Value }
+        foreach ($u in 'Heading', 'SubHeading', 'Note', 'SummaryGrid', 'TimelineGrid', 'TimelineSearch', 'TimelineSource', 'TimelineCount', 'ToolsGrid', 'Defender', 'Pack', 'ExportTimeline') { $session | Should -Contain $u }
+    }
+}

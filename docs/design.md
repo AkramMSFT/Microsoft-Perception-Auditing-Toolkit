@@ -72,7 +72,7 @@ The guide and the query library stay in Agent365-Hunting. The console bundles a 
 |---|---|---|
 | 0. Prerequisites | Confirm the signed-in user's consent covers the Graph scopes; test a Security Copilot API token and MCP `get_agent_run_messages` on a live session; test app-only Graph sessions | Each test recorded with its result |
 | 1. Collector | Command-line `-Collect` and `-Session` with the evidence pack and manifest, replacing the pack collector | Pester tests pass; a run against the lab tenant produces a complete pack |
-| 2. Console core | Launcher, sign-in, update check, Home, Sessions, Session Summary and Timeline, Coverage | Opens from the ZIP on a clean machine |
+| 2. Console core | Launcher, sign-in, update check, Home, Sessions, Session Summary, Timeline and Tools, Coverage, evidence packs from the window; queries run on background threads with the signed-in user's token | Opens from the ZIP on a clean machine |
 | 3. Transcript | MCP client (JSON-RPC over HTTP, paging), Transcript tab, transcript in the pack | Transcript of a live session matches the portal |
 | 4. Remaining pages | Agents, Activity, Changes, Hunting | Every query in the library reachable from the console |
 | 5. Watch | Scheduled `-Collect` and a waiting-for-input check that writes a file or event a SIEM can pick up | Runs unattended with the chosen sign-in |

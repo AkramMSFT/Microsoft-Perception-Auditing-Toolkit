@@ -7,6 +7,7 @@ The tool is read-only. It changes nothing in the tenant.
 ## Contents
 
 - [Features](#features)
+- [Console](#console)
 - [Requirements](#requirements)
 - [Quick start](#quick-start)
 - [Permissions](#permissions)
@@ -26,12 +27,26 @@ The tool is read-only. It changes nothing in the tenant.
 | `-Collect` | For the last 1 to 30 days: the Perception agents with their identities, risk indicators, owners, and sponsors; every session with who started it, its agents, tool, MCP, skill, and model calls; each tool call with its input; Graph requests and sign-ins by the agents; Conditional Access, directory, PIM, and Intune changes made by agents; agent setup and role changes from the audit log (up to 180 days); Perception API and MCP clients; and consumption per day and agent |
 | `-Session <id>` | One session: its record, inputs, agent runs, and output files; its timeline across observability records, tool runs, Graph requests, and sign-ins; the tools it used; and the policy changes agents made while it ran |
 | `-SignIn` | Signs in once with every permission the tool uses, for later runs to reuse |
+| `-Gui` | Opens the desktop console; `Start-Console.cmd` does this from the extracted folder |
 
 Every source that cannot be read (a missing permission, a workspace table that is not connected, a session older than Advanced Hunting keeps) is recorded in the pack with the reason, and the other sources still run.
 
+## Console
+
+Double-click `Start-Console.cmd` in the extracted folder. It unblocks the downloaded files, checks for PowerShell 7, and opens the console; arguments such as `-TenantId <tenant>` or `-DeviceCode` are passed on. The console signs in asking only for `ThreatHunting.Read.All`; whatever else has been consented for the sign-in is used where a page needs it, and the Coverage page shows what is available.
+
+| Page | What it shows | What you can do |
+|---|---|---|
+| Home | Sessions and how many a person started, the people who ran agents, model and tool calls with failures, agents with active risk indicators, MCP and API clients, and changes made by agents, then the work per agent | Select a card to open the page behind it; choose the period at the top |
+| Sessions | Every session in the period: start, minutes, who started it, agents, tool, MCP, skill and model calls, failures, output messages | Search every column, filter by how it was started, export, open a session, or open it in Defender |
+| Session window | Summary (the session's numbers, and its record and agent runs when `Perception.Read.All` is consented), Timeline (every observability record, tool run with its input, Graph request and sign-in, filterable by source), Tools | Open in Defender, export the timeline, save the session's evidence pack |
+| Coverage | Each permission and whether it is consented, whether Agent 365 records, tool runs, Graph requests and sign-ins arrive, whether the workspace tables are connected, whether the sessions and Entra APIs answer, and what no API exposes | Refresh |
+
+Queries run in the background, so the window keeps working and each card or grid fills in when its query returns. **Save evidence pack...** at the top builds the same pack as `-Collect` for the chosen period, and the session window's button the same as `-Session`; both ask where to save it. Times are UTC.
+
 ## Requirements
 
-- PowerShell 7 (`winget install Microsoft.PowerShell`).
+- PowerShell 7 (`winget install Microsoft.PowerShell`). The console needs Windows; `-Collect` and `-Session` run anywhere PowerShell 7 does.
 - The `Microsoft.Graph.Authentication` module. The tool installs version 2.39.0 for the current user when it is missing.
 - A user with Defender Advanced Hunting access, and for the other sources the roles under [Permissions](#permissions).
 - No app registration. The tool signs in as you through Microsoft Graph Command Line Tools, as Agent 365 Bulk Actions does.
@@ -126,6 +141,7 @@ The queries in `queries/` are a copy of `queries/10-perception` in the Agent365-
 | `-RateCard <file>` | Collect | Price per agent outcome for an estimated cost |
 | `-NoOutputs` | Session | Do not save the session's output files |
 | `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
+| `-Gui` | | Open the desktop console (Windows, single-threaded apartment; `Start-Console.cmd` starts it that way) |
 | `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
 
 ## Limitations
