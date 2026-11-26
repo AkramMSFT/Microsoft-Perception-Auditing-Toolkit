@@ -1,0 +1,19 @@
+// Audited actions by Project Perception agent users other than tool runs: model calls, mailbox access, incident and case changes, audit searches, queries, and directory changes
+let window = 30d;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let commonKeys = dynamic(["CreationTime", "Id", "Operation", "OrganizationId", "RecordType", "UserId", "UserKey", "UserType", "Version", "Workload", "ClientIP", "date"]);
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| where isempty(AgentName) or AgentName in (perceptionAgentNames)
+| project AccountObjectId, AgentName;
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType !in ("SentinelAIToolRunStarted", "SentinelAIToolRunCompleted")
+| where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
+| join kind=inner agentUsers on AccountObjectId
+| extend d = RawEventData
+| summarize Events = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Objects = make_set(ObjectName, 10),
+            SampleDetail = take_any(substring(tostring(bag_remove_keys(d, commonKeys)), 0, 400))
+    by AgentName = iff(isempty(AgentName), strcat("Unresolved agent user ", AccountObjectId), AgentName), Application, ActionType, Workload = tostring(d.Workload), RecordType = toint(d.RecordType)
+| order by AgentName asc, Events desc

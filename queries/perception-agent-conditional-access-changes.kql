@@ -1,0 +1,26 @@
+// Conditional Access policy changes with the actor behind each one, flagging changes made by an agent: the Identity Risk Reduction Agent recommends Conditional Access policies, and Perception creates or enables them after a user approves
+// Needs the AuditLogs table (Microsoft Entra audit logs) in the connected workspace. ByAgent is true when the actor's agentType is not notAgentic, or the actor is a Perception agent identity or agent user
+let window = 30d;
+let agentsOnly = false;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by ActorAppId = tostring(EntraAgentID)
+| project ActorAppId, AppAgentName = Name;
+AuditLogs
+| where TimeGenerated > ago(window)
+| where Category == "Policy" and OperationName has "conditional access policy"
+| extend ActorUpn = tostring(InitiatedBy.user.userPrincipalName), ActorApp = tostring(InitiatedBy.app.displayName), ActorAppId = tostring(InitiatedBy.app.appId),
+         AgentType = coalesce(tostring(InitiatedBy.user.agentType), tostring(InitiatedBy.app.agentType)),
+         PolicyName = tostring(TargetResources[0].displayName), PolicyId = tostring(TargetResources[0].id),
+         NewState = extract(@'state\\?"\s*:\s*\\?"(\w+)', 1, tostring(TargetResources[0].modifiedProperties))
+| lookup kind=leftouter agentApps on ActorAppId
+| extend Actor = case(isnotempty(AppAgentName), strcat(AppAgentName, " (agent identity)"), isnotempty(ActorUpn), ActorUpn, isnotempty(ActorApp), strcat(ActorApp, " (application)"), "Unknown"),
+         ByAgent = (isnotempty(AgentType) and AgentType != "notAgentic") or isnotempty(AppAgentName) or ActorUpn startswith "SecurityCopilotAgentUser-"
+| where not(agentsOnly) or ByAgent
+| summarize Changes = count(), States = make_set_if(NewState, isnotempty(NewState), 4), FirstChange = min(TimeGenerated), LastChange = max(TimeGenerated), Results = make_set(Result, 3)
+    by ByAgent, Actor, AgentType, OperationName, PolicyName, PolicyId
+| order by ByAgent desc, LastChange desc

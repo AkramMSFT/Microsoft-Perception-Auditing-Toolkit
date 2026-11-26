@@ -1,0 +1,37 @@
+// Project Perception sessions from Agent 365 observability: one row per session with who started it, when, the agents that took part, and how many tool calls, MCP tool calls, skill calls, model calls, and agent output messages each session made, with failures and the models used
+// SessionId is the Perception session id shown in the portal URL (/perception/session/<id>). Recorded since Perception general availability (17 November 2026); sessions started automatically or by another agent carry no user
+let window = 7d;
+let sessionId = "";
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registry = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(ObservabilityID)
+| summarize arg_max(Timestamp, Name) by AgentKey = tostring(ObservabilityID)
+| project AgentKey, RegisteredName = Name;
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput")
+| extend d = RawEventData
+| extend InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName))
+| where InternalName startswith "Global.Microsoft.Defender."
+| extend SessionId = tostring(d.SessionIdentity)
+| where isnotempty(SessionId) and (isempty(sessionId) or SessionId == sessionId)
+| extend AgentKey = iff(ActionType == "InvokeAgent", tostring(d.TargetAgentId), tostring(d.AgentId)),
+         StartedBy = iff(ActionType == "InvokeAgent" and tostring(d.UserId) has "@", tostring(d.UserId), ""),
+         ToolType = tostring(d.ToolType), ToolName = tostring(d.ToolName),
+         Model = tostring(d.CopilotEventData.ModelTransparencyDetails[0].ModelName),
+         ErrorText = coalesce(tostring(d.ErrorMessage), tostring(d.CopilotEventData.ErrorMessage))
+| lookup kind=leftouter registry on AgentKey
+| extend Agent = coalesce(RegisteredName, replace_string(InternalName, "Global.Microsoft.Defender.", ""))
+| where isempty(agentName) or Agent == agentName
+| summarize Started = min(Timestamp), LastActivity = max(Timestamp), StartedBy = make_set_if(StartedBy, isnotempty(StartedBy), 5),
+            Agents = make_set(Agent, 12), Invocations = countif(ActionType == "InvokeAgent"), UnattributedInvocations = countif(ActionType == "InvokeAgent" and isempty(StartedBy)),
+            ToolCalls = countif(ActionType == "ExecuteToolBySDK"), McpToolCalls = countif(ToolType == "MCP Server"), SkillCalls = countif(ToolName == "skill"),
+            FailedToolCalls = countif(ActionType == "ExecuteToolBySDK" and isnotempty(ErrorText)),
+            ModelCalls = countif(ActionType == "InferenceCall"), FailedModelCalls = countif(ActionType == "InferenceCall" and isnotempty(ErrorText)), OutputMessages = countif(ActionType == "AISpanOutput"), Models = make_set_if(Model, isnotempty(Model), 4)
+    by SessionId
+| extend Initiation = case(array_length(StartedBy) > 0, "Started by a user", "Automated or started by another agent"), DurationMinutes = datetime_diff("minute", LastActivity, Started)
+| project Started, LastActivity, DurationMinutes, SessionId, Initiation, StartedBy, Agents, Invocations, ToolCalls, McpToolCalls, SkillCalls, FailedToolCalls, ModelCalls, FailedModelCalls, OutputMessages, Models, UnattributedInvocations
+| order by Started desc

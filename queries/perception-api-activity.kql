@@ -1,0 +1,24 @@
+// Calls to the Perception agentic security API in Microsoft Graph: who listed, created, or cancelled sessions, read their inputs, agent runs, and outputs, or downloaded output files, and which calls were refused
+// Reads GraphAPIAuditEvents (30 days, no setup). Sessions started or stopped in the Perception portal use an internal API and do not appear here
+let window = 30d;
+let identities = IdentityInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, AccountUpn, AccountDisplayName) by AccountObjectId = tostring(AccountObjectId);
+GraphAPIAuditEvents
+| where Timestamp > ago(window)
+| where RequestUri has "/security/agenticSecurity"
+| extend Path = tostring(split(RequestUri, "?")[0]), ResponseStatusCode = toint(ResponseStatusCode)
+| extend SessionId = extract(@"/sessions/([0-9a-fA-F-]{36})", 1, Path)
+| extend Action = case(
+    RequestMethod == "POST" and Path endswith "/cancel", "Cancel session",
+    RequestMethod == "POST" and Path endswith "/sessions", "Create session",
+    RequestMethod == "GET" and Path endswith "/content", "Download output file",
+    RequestMethod == "GET" and Path has "/playbookDefinitions", "Read playbook definitions",
+    RequestMethod == "GET" and isempty(SessionId), "List sessions",
+    RequestMethod == "GET", strcat("Read session ", coalesce(extract(@"/sessions/[^/]+/(\w+)", 1, Path), "details")),
+    strcat(RequestMethod, " ", Path))
+| lookup kind=leftouter identities on AccountObjectId
+| extend Caller = case(isnotempty(AccountUpn), AccountUpn, isnotempty(AccountObjectId), AccountObjectId, "App-only")
+| project Timestamp, Action, Outcome = iff(ResponseStatusCode >= 400, strcat("Refused (", ResponseStatusCode, ")"), "Succeeded"), Caller, CallerName = AccountDisplayName,
+          ApplicationId, SessionId, RequestMethod, Path, Scopes, IpAddress, RequestId
+| order by Timestamp desc

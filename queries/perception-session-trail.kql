@@ -1,0 +1,65 @@
+// Everything one Project Perception session did, as one timeline: agent invocations, tool and model calls, and agent output messages from Agent 365 observability, the tool runs with their input parameters, other audited actions, Microsoft Graph requests, and sign-ins of the agents that took part
+// Observability records carry the session id; the other sources are tied to the session by agent and by the session's time window, so another session of the same agent running at the same time also appears. Set sessionId to the id in the portal URL (/perception/session/<id>)
+let sessionId = "00000000-0000-0000-0000-000000000000";
+let window = 30d;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registry = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(ObservabilityID)
+| summarize arg_max(Timestamp, Name, EntraAgentID) by AgentKey = tostring(ObservabilityID)
+| project AgentKey, Agent = Name, EntraAgentID = tostring(EntraAgentID);
+let observed = CloudAppEvents
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput")
+| where tostring(RawEventData.SessionIdentity) == sessionId
+| extend d = RawEventData
+| extend AgentKey = iff(ActionType == "InvokeAgent", tostring(d.TargetAgentId), tostring(d.AgentId)), InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName))
+| lookup kind=leftouter registry on AgentKey
+| extend Agent = coalesce(Agent, replace_string(InternalName, "Global.Microsoft.Defender.", ""));
+let startTime = toscalar(observed | summarize min(Timestamp)) - 2m;
+let endTime = toscalar(observed | summarize max(Timestamp)) + 2m;
+let sessionAgents = observed | distinct Agent, EntraAgentID;
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend Agent = trim_end(@"\s*\(Security Copilot\)", AccountDisplayName)
+| join kind=inner sessionAgents on Agent
+| project AccountObjectId = tostring(AccountObjectId), Agent;
+let agentIdentities = sessionAgents | where isnotempty(EntraAgentID) | project ApplicationId = EntraAgentID, Agent;
+union
+ (observed
+  | extend Source = "Agent 365 observability",
+           Action = case(ActionType == "InvokeAgent", "Agent invoked", ActionType == "ExecuteToolBySDK", strcat(iff(tostring(d.ToolType) == "MCP Server", "MCP tool ", "Tool "), tostring(d.ToolName)), ActionType == "AISpanOutput", "Agent output message", strcat("Model call ", tostring(d.CopilotEventData.ModelTransparencyDetails[0].ModelName))),
+           Actor = iff(tostring(d.UserId) has "@", tostring(d.UserId), Agent),
+           Target = coalesce(tostring(d.ServerAddress), tostring(d.OutputMessageId)),
+           Result = coalesce(tostring(d.ErrorMessage), tostring(d.CopilotEventData.ErrorMessage), "Succeeded")
+  | project Timestamp, Source, Agent, Actor, Action, Target, Result),
+ (CloudAppEvents
+  | where Timestamp between (startTime .. endTime) and ActionType != "SentinelAIToolRunStarted"
+  | where AccountObjectId in ((agentUsers | project AccountObjectId)) and ActionType !in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput", "CopilotInteraction")
+  | lookup kind=inner agentUsers on AccountObjectId
+  | extend d = RawEventData
+  | extend Source = iff(ActionType == "SentinelAIToolRunCompleted", "Tool run (audit)", "Other audited action"),
+           Action = iff(ActionType == "SentinelAIToolRunCompleted", strcat("Tool run ", tostring(d.ToolName)), ActionType),
+           Actor = Agent,
+           Target = substring(coalesce(tostring(d.InputParameters), tostring(d.ObjectId), tostring(d.IncidentId), tostring(ActivityObjects)), 0, 400),
+           Result = coalesce(tostring(d.FailureReason), "Succeeded")
+  | project Timestamp, Source, Agent, Actor, Action, Target, Result),
+ (GraphAPIAuditEvents
+  | where Timestamp between (startTime .. endTime)
+  | where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentIdentities | project ApplicationId)))
+  | lookup kind=leftouter agentUsers on AccountObjectId
+  | lookup kind=leftouter agentIdentities on ApplicationId
+  | extend Agent = coalesce(Agent, Agent1)
+  | extend Source = "Microsoft Graph request", Action = strcat(RequestMethod, " ", tostring(split(tostring(split(RequestUri, "?")[0]), "/", 4)[0])), Actor = Agent,
+           Target = substring(tostring(split(RequestUri, "?")[0]), 0, 300), Result = iff(toint(ResponseStatusCode) >= 400, strcat("Failed (", ResponseStatusCode, ")"), "Succeeded")
+  | project Timestamp, Source, Agent, Actor, Action, Target, Result),
+ (EntraIdSignInEvents
+  | where Timestamp between (startTime .. endTime)
+  | where AccountObjectId in ((agentUsers | project AccountObjectId))
+  | lookup kind=inner agentUsers on AccountObjectId
+  | summarize Timestamp = min(Timestamp), SignIns = count(), Failed = countif(ErrorCode != 0) by Agent, Application, ResourceDisplayName
+  | extend Source = "Sign-in (agent user)", Actor = Agent, Action = strcat("Token for ", ResourceDisplayName), Target = strcat(Application, ", ", SignIns, " sign-ins"), Result = iff(Failed > 0, strcat(Failed, " failed"), "Succeeded")
+  | project Timestamp, Source, Agent, Actor, Action, Target, Result)
+| order by Timestamp asc

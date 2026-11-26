@@ -1,0 +1,44 @@
+// Directory, Conditional Access, Global Secure Access, PIM, and Intune changes made by Project Perception agents: the agent-security playbooks deploy Conditional Access in report-only mode, Global Secure Access and Execution Container policies, and the Risk Reduction Agent runs approved Intune patching, all after a person approves in the session
+// Needs the AuditLogs (Microsoft Entra audit logs) and IntuneAuditLogs tables in the connected workspace; a missing table is skipped. Set perceptionOnly to false to include changes by any agent identity (agentType other than notAgentic)
+let window = 30d;
+let perceptionOnly = true;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent", "Risk Reduction Agent"]);
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by ActorId = tostring(EntraAgentID)
+| project ActorId, AppAgent = Name;
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend UserAgent = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| where UserAgent == "Unresolved agent user" or UserAgent in (perceptionAgentNames)
+| project ActorId = tostring(AccountObjectId), UserAgent;
+union isfuzzy=true
+ (AuditLogs
+  | where TimeGenerated > ago(window) and not(OperationName matches regex @"^(Get|List|Validate|Read) ")
+  | extend AgentType = coalesce(tostring(InitiatedBy.user.agentType), tostring(InitiatedBy.app.agentType)),
+           UserId = tostring(InitiatedBy.user.id), AppId = tostring(InitiatedBy.app.appId), AppName = tostring(InitiatedBy.app.displayName), Upn = tostring(InitiatedBy.user.userPrincipalName)
+  | extend ActorId = iff(isnotempty(UserId), UserId, AppId)
+  | lookup kind=leftouter agentApps on ActorId
+  | lookup kind=leftouter agentUsers on ActorId
+  | extend Agent = coalesce(AppAgent, UserAgent, iff(Upn startswith "SecurityCopilotAgentUser-", "Unresolved agent user", ""))
+  | where isnotempty(Agent) or (not(perceptionOnly) and isnotempty(AgentType) and AgentType != "notAgentic")
+  | project Timestamp = TimeGenerated, Source = "Entra audit", Service = LoggedByService, Category, Operation = OperationName,
+            Agent = trim_end(@"\s*\(Security Copilot\)", coalesce(Agent, AppName, Upn)), ActorType = iff(isnotempty(UserId), strcat("Agent user (", AgentType, ")"), strcat("Agent identity (", AgentType, ")")),
+            Target = tostring(TargetResources[0].displayName), TargetId = tostring(TargetResources[0].id), Result),
+ (IntuneAuditLogs
+  | where TimeGenerated > ago(window)
+  | extend P = todynamic(Properties)
+  | extend ActorUserId = tostring(P.Actor.ObjectId), ActorAppId = tostring(P.Actor.Application), ActorUpn = tostring(P.Actor.UPN)
+  | extend ActorId = iff(isnotempty(ActorUserId), ActorUserId, ActorAppId)
+  | lookup kind=leftouter agentApps on ActorId
+  | lookup kind=leftouter agentUsers on ActorId
+  | extend Agent = coalesce(AppAgent, UserAgent, iff(ActorUpn startswith "SecurityCopilotAgentUser-", "Unresolved agent user", ""))
+  | where isnotempty(Agent)
+  | project Timestamp = TimeGenerated, Source = "Intune audit", Service = "Intune", Category = tostring(P.Category), Operation = OperationName,
+            Agent, ActorType = iff(isnotempty(ActorUpn), "Agent user", "Agent identity"),
+            Target = strcat_array(P.TargetDisplayNames, ", "), TargetId = strcat_array(P.TargetObjectIds, ", "), Result = tostring(P.ActivityResultStatus))
+| order by Timestamp desc

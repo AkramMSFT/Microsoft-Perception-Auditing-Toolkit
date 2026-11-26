@@ -1,0 +1,29 @@
+// Tools Project Perception agents called, from Agent 365 observability: per session, agent, and tool, whether it is a function, a skill, or an MCP tool, the MCP server, how often it ran, and how often it failed
+// Tool arguments and results are not recorded here, and a skill call does not name the skill; for the query text an agent ran, use perception-agent-tool-calls or perception-session-trail
+let window = 7d;
+let sessionId = "";
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registry = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(ObservabilityID)
+| summarize arg_max(Timestamp, Name) by AgentKey = tostring(ObservabilityID)
+| project AgentKey, RegisteredName = Name;
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| extend d = RawEventData
+| where tostring(d.AgentName) startswith "Global.Microsoft.Defender."
+| extend SessionId = tostring(d.SessionIdentity)
+| where isempty(sessionId) or SessionId == sessionId
+| extend AgentKey = tostring(d.AgentId), ToolType = tostring(d.ToolType), ToolName = tostring(d.ToolName), ServerAddress = tostring(d.ServerAddress), ErrorText = tostring(d.ErrorMessage), ErrorCode = tostring(d.ErrorCode)
+| lookup kind=leftouter registry on AgentKey
+| extend Agent = coalesce(RegisteredName, replace_string(tostring(d.AgentName), "Global.Microsoft.Defender.", ""))
+| where isempty(agentName) or Agent == agentName
+| extend Kind = case(ToolType == "MCP Server", "MCP tool", ToolName == "skill", "Skill", "Function"),
+         McpServer = iff(ToolType == "MCP Server", coalesce(ServerAddress, extract(@"^(.+)-[^-]+$", 1, ToolName)), "")
+| summarize Calls = count(), Failed = countif(isnotempty(ErrorText) or (isnotempty(ErrorCode) and ErrorCode != "0")), Errors = make_set_if(substring(ErrorText, 0, 120), isnotempty(ErrorText), 3),
+            Sessions = dcount(SessionId), FirstCall = min(Timestamp), LastCall = max(Timestamp)
+    by Agent, Kind, McpServer, ToolName
+| order by Agent asc, Calls desc

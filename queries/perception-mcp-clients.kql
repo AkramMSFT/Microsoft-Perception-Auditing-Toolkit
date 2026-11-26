@@ -1,0 +1,32 @@
+// Clients that sign in to the Security Copilot API outside the Defender and Security Copilot portals, such as the Perception MCP server used from Visual Studio Code, GitHub Copilot CLI, Microsoft Foundry, or a ChatGPT or Claude connector, with the Perception sessions each user started soon after signing in. Microsoft service front ends that also call this API are left out unless includeMicrosoftServices is true
+// The Perception MCP server accepts only a delegated token for Perception.Operate.All on the Security Copilot API. No record names the client that started a session, so SessionsStartedAfter is a time correlation: sessions the same user started within followMinutes of a sign-in from that client
+let window = 14d;
+let followMinutes = 60;
+let securityCopilotApi = "bb3d68c2-d09e-4455-94a0-e323996dbaa3";
+let includeMicrosoftServices = false;
+let knownMcpClients = dynamic(["Visual Studio Code", "GitHub Copilot", "Microsoft Foundry", "Azure AI Foundry", "ChatGPT", "OpenAI", "Claude", "Anthropic"]);
+let microsoftServices = @"^(Microsoft|Security Copilot|SecOps|Sentinel|Azure|Office|Identity|Intune|M365|Purview|Defender|Entra|Power|Windows|Teams|SharePoint|Exchange|ADIbizaUX|Data Security|My Profile|MTP-|EASM)";
+let microsoftServiceAppIds = dynamic(["80ccca67-54bd-44ab-8625-4b79c4dc7775"]);
+let signIns = EntraIdSignInEvents
+| where Timestamp > ago(window)
+| where tostring(column_ifexists("ResourceId", "")) == securityCopilotApi or ResourceDisplayName == "Security Copilot API"
+| where not(Application startswith "SecurityCopilotAgentIdentity") and not(Application endswith "(Security Copilot)") and not(AccountUpn startswith "SecurityCopilotAgentUser-")
+| where includeMicrosoftServices or Application has_any (knownMcpClients) or not(Application matches regex microsoftServices or ApplicationId in (microsoftServiceAppIds))
+| where isnotempty(AccountUpn)
+| project SignIn = Timestamp, Upn = tolower(AccountUpn), Application, ApplicationId, ErrorCode;
+let sessions = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "InvokeAgent"
+| extend d = RawEventData
+| where tostring(d.TargetAgentName) startswith "Global.Microsoft.Defender." and tostring(d.UserId) has "@"
+| project Invoked = Timestamp, Upn = tolower(tostring(d.UserId)), SessionId = tostring(d.SessionIdentity), Agent = replace_string(tostring(d.TargetAgentName), "Global.Microsoft.Defender.", "");
+let followed = signIns
+| where ErrorCode == 0
+| join kind=inner sessions on Upn
+| where Invoked between (SignIn .. (SignIn + followMinutes * 1m))
+| summarize SessionsStartedAfter = dcount(SessionId), SampleSessions = make_set(SessionId, 5), Agents = make_set(Agent, 6) by Upn, Application;
+signIns
+| summarize SignIns = count(), Failed = countif(ErrorCode != 0), FailureCodes = make_set_if(ErrorCode, ErrorCode != 0, 5), FirstSignIn = min(SignIn), LastSignIn = max(SignIn) by Application, ApplicationId, Upn
+| join kind=leftouter followed on Upn, Application
+| extend ClientType = iff(Application has_any (knownMcpClients), "Known MCP client", "Other client")
+| project Application, ClientType, ApplicationId, User = Upn, SignIns, Failed, FailureCodes, FirstSignIn, LastSignIn, SessionsStartedAfter = coalesce(SessionsStartedAfter, 0), Agents, SampleSessions
+| order by SessionsStartedAfter desc, SignIns desc

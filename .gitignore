@@ -1,0 +1,12 @@
+# Editor and OS
+*.log
+*.tmp
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Evidence packs and local runs: tenant data never goes into the repository
+out/
+packs/
+*.zip

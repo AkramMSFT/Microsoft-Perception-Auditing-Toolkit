@@ -1,0 +1,36 @@
+// Microsoft Graph requests by Project Perception agents, made through the agent user or app-only as the agent identity: which APIs each agent called, which incidents, alerts, and users it read, the permissions in its token, and which requests failed
+// Reads GraphAPIAuditEvents, which Advanced Hunting fills without any setup and keeps for 30 days. For longer periods use perception-agent-graph-requests-workspace. Request bodies are not logged; take query text from perception-agent-tool-calls
+let window = 7d;
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let objectPath = @"/(incidents|alerts_v2|users|servicePrincipals|groups|devices|applications|directoryRoles|directoryObjects)/([^/]+)";
+let guid = @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| where isempty(agentName) or AgentName == agentName
+| project AccountObjectId = tostring(AccountObjectId), AgentName;
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(EntraAgentID) and (isempty(agentName) or Name == agentName)
+| summarize arg_max(Timestamp, Name) by ApplicationId = tostring(EntraAgentID)
+| project ApplicationId, AppAgentName = Name;
+GraphAPIAuditEvents
+| where Timestamp > ago(window)
+| where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentApps | project ApplicationId)))
+| project Timestamp, AccountObjectId, ApplicationId, RequestMethod, RequestUri, ResponseStatusCode = toint(ResponseStatusCode), Scopes
+| lookup kind=leftouter agentUsers on AccountObjectId
+| lookup kind=leftouter agentApps on ApplicationId
+| extend Caller = iff(isnotempty(AccountObjectId), "Agent user", "Agent identity, app-only"), AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
+| where isnotempty(AgentName)
+| extend Path = tostring(split(RequestUri, "?")[0])
+| extend Api = replace_regex(replace_regex(Path, objectPath, @"/\1/{id}"), guid, "{id}"), ObjectId = extract(objectPath, 2, Path)
+| summarize Requests = count(), Failed = countif(ResponseStatusCode >= 400), FailureCodes = make_set_if(ResponseStatusCode, ResponseStatusCode >= 400, 5),
+    Objects = dcountif(ObjectId, isnotempty(ObjectId)), SampleObjects = make_set_if(ObjectId, isnotempty(ObjectId), 10), TokenScopes = make_set(Scopes, 3),
+    FirstRequest = min(Timestamp), LastRequest = max(Timestamp)
+    by AgentName, Caller, RequestMethod, Api, AppId = ApplicationId
+| order by AgentName asc, Requests desc

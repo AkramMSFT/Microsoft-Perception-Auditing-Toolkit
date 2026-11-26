@@ -1,0 +1,32 @@
+// Who set up or changed Project Perception agents: agent enable, edit, and removal and their automatic triggers, Defender role assignments (URBAC), and directory changes that reference a Perception agent, its identity, blueprint, or agent user
+// Agent management records carry the Perception agent id as AgentInstanceID; the directory records for the identity itself are written by the Security Copilot Agent Management application, not by the administrator
+let window = 30d;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registryKeys = AgentsInfo
+| where Timestamp > ago(window)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| extend Keys = pack_array(tostring(SourceAgentId), tostring(EntraAgentID), tostring(EntraBlueprintID))
+| mv-expand Key = Keys to typeof(string)
+| project Key, AgentName = Name, KeyType = case(Key == tostring(SourceAgentId), "Perception agent", Key == tostring(EntraAgentID), "Agent identity", "Agent blueprint");
+let userKeys = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| project Key = AccountObjectId, AgentName, KeyType = "Agent user";
+let keys = union registryKeys, userKeys | where isnotempty(Key) | summarize take_any(AgentName, KeyType) by Key;
+let keyList = toscalar(keys | summarize make_set(Key));
+CloudAppEvents
+| where Timestamp > ago(window)
+| where tostring(RawEventData.Workload) in ("URBAC", "AzureActiveDirectory") or toint(RawEventData.RecordType) in (389, 390)
+| where tostring(RawEventData.UserId) !startswith "SecurityCopilotAgentUser-"
+| extend Raw = tostring(RawEventData)
+| where Raw has_any (keyList)
+| mv-apply Key = keyList to typeof(string) on (where Raw has Key | take 1)
+| join kind=inner keys on Key
+| extend d = RawEventData
+| project Timestamp, ActionType, Workload = tostring(d.Workload), RecordType = toint(d.RecordType), Actor = AccountDisplayName, ActorUpn = tostring(d.UserId), ActorObjectId = AccountObjectId,
+          AgentName, KeyType, TargetId = Key, AgentState = tostring(d.AgentState), AddedRoleAssignment = d.AddedRoleAssignment, AddedScopes = tostring(d.AddedScopes),
+          ModifiedProperties = d.ModifiedProperties, IPAddress, ReportId
+| order by Timestamp desc

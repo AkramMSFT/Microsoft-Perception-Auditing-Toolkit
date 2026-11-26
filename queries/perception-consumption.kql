@@ -1,0 +1,29 @@
+// Project Perception consumption per day and agent, from Agent 365 observability: sessions, invocations, model calls, tool and MCP tool calls, output messages, failures, and active time, the drivers behind Perception cost
+// Perception is billed by agent outcome (an alert triaged, an investigation, a detection report, a threat intelligence report, a posture assessment, a reconnaissance run); this query measures the work behind them. Spend itself is shown only in the Defender portal under Cost & usage
+let window = 30d;
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registry = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(ObservabilityID)
+| summarize arg_max(Timestamp, Name) by AgentKey = tostring(ObservabilityID)
+| project AgentKey, RegisteredName = Name;
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput")
+| extend d = RawEventData
+| extend InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName))
+| where InternalName startswith "Global.Microsoft.Defender."
+| extend AgentKey = iff(ActionType == "InvokeAgent", tostring(d.TargetAgentId), tostring(d.AgentId)), SessionId = tostring(d.SessionIdentity),
+         ErrorText = coalesce(tostring(d.ErrorMessage), tostring(d.CopilotEventData.ErrorMessage))
+| lookup kind=leftouter registry on AgentKey
+| extend Agent = coalesce(RegisteredName, replace_string(InternalName, "Global.Microsoft.Defender.", ""))
+| where isempty(agentName) or Agent == agentName
+| summarize Sessions = dcount(SessionId), Invocations = countif(ActionType == "InvokeAgent"), UserInvocations = countif(ActionType == "InvokeAgent" and tostring(d.UserId) has "@"),
+            ModelCalls = countif(ActionType == "InferenceCall"), FailedModelCalls = countif(ActionType == "InferenceCall" and isnotempty(ErrorText)),
+            ToolCalls = countif(ActionType == "ExecuteToolBySDK"), McpToolCalls = countif(ActionType == "ExecuteToolBySDK" and tostring(d.ToolType) == "MCP Server"),
+            FailedToolCalls = countif(ActionType == "ExecuteToolBySDK" and isnotempty(ErrorText)), OutputMessages = countif(ActionType == "AISpanOutput"),
+            ActiveMinutes = dcount(bin(Timestamp, 1m))
+    by Day = startofday(Timestamp), Agent
+| order by Day desc, ModelCalls desc

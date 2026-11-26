@@ -1,0 +1,28 @@
+// Sign-ins by Project Perception agent users and agent identities: the client application, the resource each one obtained tokens for, failures, and source addresses
+// Agent users appear in EntraIdSignInEvents (mostly non-interactive); agent identities appear in EntraIdSpnSignInEvents with the Entra agent id in ApplicationId
+let window = 7d;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| project AccountObjectId, AgentName;
+let agentIdentities = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(EntraAgentID)
+| project ApplicationId = tostring(EntraAgentID), AgentName = Name;
+let userSignIns = EntraIdSignInEvents
+| where Timestamp > ago(window) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| join kind=inner agentUsers on AccountObjectId
+| summarize SignIns = count(), Failed = countif(ErrorCode != 0), ErrorCodes = make_set_if(ErrorCode, ErrorCode != 0, 5), IPAddresses = make_set(IPAddress, 5), FirstSignIn = min(Timestamp), LastSignIn = max(Timestamp)
+    by AgentName, Principal = "Agent user", PrincipalId = AccountObjectId, Application, Resource = ResourceDisplayName;
+let identitySignIns = EntraIdSpnSignInEvents
+| where Timestamp > ago(window)
+| join kind=inner agentIdentities on ApplicationId
+| summarize SignIns = count(), Failed = countif(ErrorCode != 0), ErrorCodes = make_set_if(ErrorCode, ErrorCode != 0, 5), IPAddresses = make_set(IPAddress, 5), FirstSignIn = min(Timestamp), LastSignIn = max(Timestamp)
+    by AgentName, Principal = "Agent identity", PrincipalId = ApplicationId, Application, Resource = ResourceDisplayName;
+union userSignIns, identitySignIns
+| order by AgentName asc, SignIns desc

@@ -1,0 +1,163 @@
+# Perception-Audit-Console
+
+Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack: who started each session, what the agents did, which tools and MCP servers they called, what they read through Microsoft Graph, which policies they changed, how they signed in, what was set up, and the work behind Perception consumption.
+
+The tool is read-only. It changes nothing in the tenant.
+
+## Contents
+
+- [Features](#features)
+- [Requirements](#requirements)
+- [Quick start](#quick-start)
+- [Permissions](#permissions)
+- [The evidence pack](#the-evidence-pack)
+- [Consumption and cost](#consumption-and-cost)
+- [How it works](#how-it-works)
+- [Parameter reference](#parameter-reference)
+- [Limitations](#limitations)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+- [Disclaimer](#disclaimer)
+
+## Features
+
+| Mode | What it collects |
+|---|---|
+| `-Collect` | For the last 1 to 30 days: the Perception agents with their identities, risk indicators, owners, and sponsors; every session with who started it, its agents, tool, MCP, skill, and model calls; each tool call with its input; Graph requests and sign-ins by the agents; Conditional Access, directory, PIM, and Intune changes made by agents; agent setup and role changes from the audit log (up to 180 days); Perception API and MCP clients; and consumption per day and agent |
+| `-Session <id>` | One session: its record, inputs, agent runs, and output files; its timeline across observability records, tool runs, Graph requests, and sign-ins; the tools it used; and the policy changes agents made while it ran |
+| `-SignIn` | Signs in once with every permission the tool uses, for later runs to reuse |
+
+Every source that cannot be read (a missing permission, a workspace table that is not connected, a session older than Advanced Hunting keeps) is recorded in the pack with the reason, and the other sources still run.
+
+## Requirements
+
+- PowerShell 7 (`winget install Microsoft.PowerShell`).
+- The `Microsoft.Graph.Authentication` module. The tool installs version 2.39.0 for the current user when it is missing.
+- A user with Defender Advanced Hunting access, and for the other sources the roles under [Permissions](#permissions).
+- No app registration. The tool signs in as you through Microsoft Graph Command Line Tools, as Agent 365 Bulk Actions does.
+
+## Quick start
+
+Download the ZIP of `main`, extract it, and in that folder:
+
+```powershell
+# Sign in once (a window, or a device code where no window can be shown)
+pwsh -File .\Perception-Audit-Console.ps1 -SignIn -TenantId <tenant id or domain>
+
+# The last 7 days, with each session's output files, as a ZIP
+pwsh -File .\Perception-Audit-Console.ps1 -Collect -Days 7 -DownloadOutputs -Zip -TenantId <tenant id or domain>
+
+# One session: the id in the portal address /perception/session/<id>
+pwsh -File .\Perception-Audit-Console.ps1 -Session <session id> -TenantId <tenant id or domain>
+```
+
+Packs are written under `%LOCALAPPDATA%\Perception-Audit-Console\packs` unless `-OutDir` is given. A pack holds tenant data: keep it where your evidence handling rules allow.
+
+Once a day the tool asks GitHub whether a newer copy exists and prints a notice when one does. It sends nothing about the tenant. `PERCEPTION_AUDIT_NO_UPDATE_CHECK=1` turns the check off.
+
+## Permissions
+
+Delegated Microsoft Graph permissions, requested only for the sources a run needs:
+
+| Permission | Used for |
+|---|---|
+| `ThreatHunting.Read.All` | Every Advanced Hunting query |
+| `Perception.Read.All` | Sessions, inputs, agent runs, outputs, agent outcomes |
+| `Application.Read.All`, `User.Read.All` | Agent identities, agent users, owners, sponsors |
+| `AuditLog.Read.All` | Entra sign-ins and directory audits |
+| `AuditLogsQuery.Read.All` | The Purview audit search |
+
+Each needs administrator consent once for Microsoft Graph Command Line Tools (or for your own app registration with `-ClientId`). When sign-in is refused because `Perception.Read.All` or `AuditLogsQuery.Read.All` is not consented, the tool signs in again without it and records the sources that need it as skipped. `-Skip Sessions` and `-Skip Audit` leave them out from the start.
+
+The signed-in user also needs: Defender hunting access; Perception access to the agents (Security Reader); an audit role such as Audit Reader for the audit search; and Reports Reader or Security Reader for Entra logs. Queries marked as needing workspace tables (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`) need those logs sent to the Microsoft Sentinel workspace connected to Defender.
+
+## The evidence pack
+
+| File | Content |
+|---|---|
+| `manifest.json` | Tool version, mode, account and tenant, parameters, every source with what was asked, row count, status (`ok`, `failed`, `skipped`, `partial`, `estimate`), duration and error, the SHA-256 of every file, and what no API exposes |
+| `_summary.csv` | The sources table from the manifest |
+| `hunting-<query>.csv` | One file per Advanced Hunting query, named after the query in `queries/` |
+| `perception-sessions.csv`, `perception-agent-runs.csv`, `perception-session-outputs.csv` | Sessions from the Graph sessions API (`perception-session.csv` in session mode) |
+| `session-outputs/<session id>/` | Output files, with `-DownloadOutputs` or in session mode |
+| `entra-identities.csv`, `entra-signins.csv`, `entra-directory-audits.csv` | Entra records for each agent |
+| `audit-setup-records.csv`, `audit-tool-runs.csv` | Purview audit records |
+| `consumption-agent-outcomes.csv` | Agent outcomes per day, priced with `-RateCard` |
+
+Times are ISO 8601 UTC. Cells that start with `=`, `+`, `-`, or `@` are written with a leading apostrophe so they cannot run as formulas in Excel. To show a pack has not changed, compare each file's SHA-256 with the manifest.
+
+## Consumption and cost
+
+Perception is billed by agent outcome: an alert triaged, an investigation, a detection report, a threat intelligence report, a posture assessment, or a reconnaissance run. No public API returns the spend; the **Cost & usage** page in the Defender portal is the record of actual cost and needs Security Administrator.
+
+The pack measures what drives it:
+
+- `hunting-perception-consumption.csv`: per day and agent, sessions, invocations, model calls, tool and MCP tool calls, output messages, failures, and active minutes.
+- `consumption-agent-outcomes.csv`: succeeded runs of the outcome agents per day, one outcome each. Microsoft's own outcome count is on the Cost & usage page.
+- `-RateCard <file>`: your price per outcome, from the Perception cost estimator or your agreement, adds an estimated cost per row. Start from `rate-card.example.json`. The tool holds no prices of its own.
+
+## How it works
+
+| API | Used for |
+|---|---|
+| Graph `POST /v1.0/security/runHuntingQuery` | The queries in `queries/`, always with a 30-day timespan so lookups see the whole retention; each query's `window` sets the period of its results |
+| Graph beta `/security/agenticSecurity/sessions` | Sessions, inputs, agent runs, outputs and their content |
+| Graph beta `/servicePrincipals`, `/users` | Agent identities, agent users, owners, sponsors |
+| Graph beta `/auditLogs/signIns`, v1.0 `/auditLogs/directoryAudits` | Sign-ins and changes for each agent |
+| Graph `POST /v1.0/security/auditLog/queries` | Agent setup, trigger and role records, and optionally tool runs, up to 180 days |
+| GitHub `api.github.com` | Whether this copy is the latest, at most once a day |
+
+The queries in `queries/` are a copy of `queries/10-perception` in the Agent365-Hunting library, which the Perception auditing and logging guide documents. `tools/Sync-Queries.ps1 -Library <path> -Check` reports any difference.
+
+## Parameter reference
+
+| Parameter | Mode | Meaning |
+|---|---|---|
+| `-Collect` | | Collect a period (default mode) |
+| `-Session <id>` | | Collect one session |
+| `-SignIn` | | Sign in once with every permission |
+| `-Days <1-30>` | Collect | Period for hunting, sessions, and Entra logs (default 7) |
+| `-AuditDays <1-180>` | Collect | Period for the audit search (default `-Days`) |
+| `-AgentName <name>` | Collect | One agent, by its registry name |
+| `-Skip <sources>` | Collect | Any of `Hunting`, `Sessions`, `Identities`, `SignIns`, `DirectoryAudits`, `Audit`, comma-separated |
+| `-IncludeToolRunsFromAudit` | Collect | Add the agents' tool runs from the audit log, for periods older than 30 days |
+| `-DownloadOutputs` | Collect | Save every session's output files |
+| `-MaxSessions`, `-MaxSignInsPerAgent` | Collect | Caps (500 and 2000) |
+| `-RateCard <file>` | Collect | Price per agent outcome for an estimated cost |
+| `-NoOutputs` | Session | Do not save the session's output files |
+| `-OutDir <folder>`, `-Zip` | Collect, Session | Where the pack goes, and whether to zip it |
+| `-TenantId`, `-ClientId`, `-DeviceCode` | All | Tenant, your own app registration, and device code sign-in. `PERCEPTION_AUDIT_TENANT_ID` and `PERCEPTION_AUDIT_CLIENT_ID` set the first two for every run |
+
+## Limitations
+
+- Not collected, because no API exposes them: the session chat, task steps, and approvals; prompt and response text; the Insights dashboards; changes to playbook automation rules and budgets; and calls to the Perception MCP server tools.
+- The sessions API is in beta and delegated only.
+- Advanced Hunting keeps 30 days. Use `-AuditDays` with `-IncludeToolRunsFromAudit` for older tool runs, or extend table retention in Microsoft Sentinel.
+- Sessions older than 30 days get their session record and outputs, but no timeline.
+
+## Troubleshooting
+
+| Symptom | Cause and fix |
+|---|---|
+| Sign-in window closes as cancelled | The sign-in asked for administrator approval, or the window was closed. Run with `-DeviceCode`, or `-Skip Sessions` when `Perception.Read.All` is not consented |
+| `The code expired before it was used` | Enter the device code within about two minutes; the reason Entra gave is shown in brackets |
+| Every source returns 0 rows | The run signed in to another tenant (the tenant of the saved sign-in). Pass `-TenantId` |
+| `Perception: sessions` refused with "does not have access to the selected workspace" | The account has no Perception access in that tenant |
+| A hunting source says a table is not available | Send that log to the Microsoft Sentinel workspace connected to Defender |
+
+## Development
+
+```powershell
+# Tests (Pester 6) and lint (PSScriptAnalyzer); CI runs the same on every pull request
+Invoke-Pester -Path ./tests
+Invoke-ScriptAnalyzer -Path ./Perception-Audit-Console.ps1 -Settings ./PSScriptAnalyzerSettings.psd1
+
+# Keep the bundled queries identical to the library
+./tools/Sync-Queries.ps1 -Library ../Agent365-Hunting -Check
+```
+
+The design, including the planned console, transcript, and watch phases, is in [docs/design.md](docs/design.md).
+
+## Disclaimer
+
+Provided as is, without warranty. Perception and several of the APIs it reads are in preview or beta and can change. See [LICENSE](LICENSE).
