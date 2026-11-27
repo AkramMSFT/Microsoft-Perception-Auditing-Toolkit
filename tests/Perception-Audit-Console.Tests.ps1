@@ -635,9 +635,56 @@ Describe 'Home cards' {
         foreach ($c in $cards) { $c.Target | Should -Not -Be 'Home' }
         ($cards | Where-Object Title -eq 'Tool calls').Target | Should -Be 'Activity|All tool calls per agent'
         ($cards | Where-Object Title -eq 'Model calls').Target | Should -Be 'Sessions'
+        ($cards | Where-Object Title -eq 'Playbooks').Note | Should -BeLike 'Select to load*'
+        $data['playbooks'] = @([pscustomobject]@{ Playbook = 'Triage alert'; Sessions = 22 }, [pscustomobject]@{ Playbook = 'Investigate attack'; Sessions = 38 })
+        $pb = @(Get-HomeCards -Data $data -Errors @{}) | Where-Object Title -eq 'Playbooks'
+        $pb.Value | Should -Be '2'
+        $pb.Note | Should -Be '60 sessions in the period; most run: Investigate attack (38)'
+        $pb.Target | Should -Be 'Playbooks'
         foreach ($c in $cards | Where-Object { $_.Target -match '\|' }) {
             $page, $view = $c.Target -split '\|', 2
             @(Get-QueryViews $page | ForEach-Object Label) | Should -Contain $view
         }
+    }
+}
+
+Describe 'Playbooks' {
+    BeforeAll {
+        $pb = [pscustomobject]@{ id = 'g1'; uniqueName = 'analyze-article'; displayName = 'Extract threat intelligence'; description = 'Extract threats.'; webUrl = 'https://example.test/p'
+            triggers = @([pscustomobject]@{ inputs = @([pscustomobject]@{ displayName = 'Threat intelligence trigger'; acceptedInputTypes = @('defenderThreatIntelligenceId'); required = $true }) })
+            agents = @([pscustomobject]@{ id = 'Microsoft.Defender.MainAgent' }, [pscustomobject]@{ id = 'Microsoft.Defender.InvestigationAgent' }) }
+        $s1 = [pscustomobject]@{ id = 'S1'; status = 'succeeded'; statusDetail = 'completed'; createdAt = '2026-11-27T17:13:26.8+04:00'; displayName = 'x'
+            inputs = @([pscustomobject]@{ type = 'defenderThreatIntelligenceId'; value = 'v1'; displayName = 'Tool Profile: ARTEX' }); tags = @('method:Manual', 'playbookId=analyze-article') }
+    }
+    It 'turns a playbook into a row with registry agent names and its inputs' {
+        $r = ConvertTo-PlaybookRow $pb
+        $r.Agents | Should -Be 'Main Agent, Attack Investigation Agent'
+        $r.Inputs | Should -Be 'Threat intelligence trigger (defenderThreatIntelligenceId, required)'
+        $r.PlaybookKey | Should -Be 'analyze-article'
+    }
+    It 'reads the playbook, start method and inputs from a session, in UTC' {
+        $m = ConvertTo-McpSessionRow $s1
+        $m.PlaybookKey | Should -Be 'analyze-article'
+        $m.StartedHow | Should -Be 'Manual'
+        $m.Status | Should -Be 'succeeded, completed'
+        $m.Inputs | Should -Be 'Tool Profile: ARTEX'
+        $m.Created | Should -BeLike '2026-11-27T13:13:26*'
+    }
+    It 'adds the playbook columns to the session rows by session id' {
+        $m = ConvertTo-McpSessionRow $s1; $m | Add-Member -NotePropertyName Playbook -NotePropertyValue 'Extract threat intelligence'
+        $rows = @(Merge-SessionPlaybook -Rows @([pscustomobject]@{ Started = 't'; SessionId = 's1'; Agents = 'Main Agent' }, [pscustomobject]@{ Started = 't2'; SessionId = 's2'; Agents = 'Recon Agent' }) -McpSessions @($m))
+        $rows[0].Playbook | Should -Be 'Extract threat intelligence'
+        $rows[0].PSObject.Properties.Name[1] | Should -Be 'Playbook'
+        $rows[1].Playbook | Should -Be ''
+        $rows[1].Agents | Should -Be 'Recon Agent'
+    }
+    It 'counts the sessions of each playbook in the period' {
+        Mock Invoke-McpTool { if ($Name -eq 'list_playbooks') { [pscustomobject]@{ value = @($pb) } } else { [pscustomobject]@{ value = @($s1, ([pscustomobject]@{ id = 'old'; createdAt = '2020-01-01T00:00:00Z'; tags = @() })) } } }
+        Mock Get-Date { [datetime]'2026-11-28T00:00:00Z' } -ParameterFilter { -not $Date }
+        $d = Get-PlaybookData -Days 7
+        $d.Playbooks[0].Sessions | Should -Be 1
+        $d.Playbooks[0].Manual | Should -Be 1
+        @($d.Sessions).Count | Should -Be 1
+        $d.Sessions[0].Playbook | Should -Be 'Extract threat intelligence'
     }
 }

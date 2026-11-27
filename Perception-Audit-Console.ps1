@@ -1282,6 +1282,105 @@ function Get-McpPaged {
     } while ($token -and $n -lt $Max)
 }
 
+# Playbooks and the playbook each session ran. No hunting or audit record names the playbook; the Perception MCP server lists
+# the playbooks with their agents and inputs, and tags each session with its playbook and how it was started.
+$script:InternalAgentNames = @{ InvestigationAgent = 'Attack Investigation Agent'; WebAppRedAgent = 'Web App Pen Test Agent'; DefenderActionAgent = 'Web App Risk Reduction Agent' }
+
+function ConvertTo-AgentDisplayName {
+    param([string]$Id)
+    $short = $Id -replace '^(Global\.)?Microsoft\.Defender\.', ''
+    if ($script:InternalAgentNames.ContainsKey($short)) { return $script:InternalAgentNames[$short] }
+    $short -creplace '([a-z])([A-Z])', '$1 $2'
+}
+
+function ConvertTo-PlaybookRow {
+    param([object]$Playbook)
+    $inputs = foreach ($t in @($Playbook.triggers)) {
+        foreach ($i in @($t.inputs)) {
+            if (-not $i) { continue }
+            '{0} ({1}{2})' -f $i.displayName, (@($i.acceptedInputTypes) -join ' or '), $(if ($i.required) { ', required' } else { ', optional' })
+        }
+    }
+    [pscustomobject][ordered]@{
+        Playbook    = "$($Playbook.displayName)"
+        Description = "$($Playbook.description)"
+        Agents      = (@($Playbook.agents | ForEach-Object { ConvertTo-AgentDisplayName "$($_.id)" }) -join ', ')
+        Inputs      = (@($inputs) -join '; ')
+        Sessions    = 0
+        Manual      = 0
+        Automated   = 0
+        NotRecorded = 0
+        LastRun     = ''
+        PlaybookKey = "$($Playbook.uniqueName)"
+        PlaybookId  = "$($Playbook.id)"
+        PortalLink  = "$($Playbook.webUrl)"
+    }
+}
+
+function ConvertTo-McpSessionRow {
+    param([object]$Session)
+    $tags = @($Session.tags | ForEach-Object { "$_" })
+    $playbook = @($tags | Where-Object { $_ -like 'playbookId=*' } | ForEach-Object { $_.Substring(11) }) | Select-Object -First 1
+    $method = @($tags | Where-Object { $_ -like 'method:*' } | ForEach-Object { $_.Substring(7) }) | Select-Object -First 1
+    [pscustomobject][ordered]@{
+        SessionId   = "$($Session.id)"
+        PlaybookKey = "$playbook"
+        StartedHow  = if ($method) { "$method" } else { 'Not recorded' }
+        Status      = (@("$($Session.status)", "$($Session.statusDetail)") | Where-Object { $_ }) -join ', '
+        Inputs      = (@($Session.inputs | ForEach-Object { if ($_.displayName) { "$($_.displayName)" } else { "$($_.type): $($_.value)" } }) -join '; ')
+        Created     = if ($Session.createdAt) { ConvertTo-UtcText ([datetimeoffset]::Parse("$($Session.createdAt)", [Globalization.CultureInfo]::InvariantCulture)) } else { '' }
+        SessionName = "$($Session.displayName)"
+    }
+}
+
+# Every playbook, and every session created in the last $Days days with its playbook, start method, status and inputs.
+function Get-PlaybookData {
+    param([int]$Days = 7)
+    $playbooks = @((Invoke-McpTool -Name 'list_playbooks').value | Where-Object { $_ } | ForEach-Object { ConvertTo-PlaybookRow $_ })
+    $since = (Get-Date).ToUniversalTime().AddDays(-$Days)
+    $sessions = [Collections.Generic.List[object]]::new()
+    $token = $null
+    do {
+        $arguments = @{ pageSize = 100 }
+        if ($token) { $arguments['continuationToken'] = $token }
+        $page = Invoke-McpTool -Name 'list_sessions' -Arguments $arguments
+        $older = $false
+        foreach ($s in @($page.value)) {
+            if (-not $s) { continue }
+            if ($s.createdAt -and [datetimeoffset]::Parse("$($s.createdAt)", [Globalization.CultureInfo]::InvariantCulture).UtcDateTime -lt $since) { $older = $true; continue }
+            $sessions.Add((ConvertTo-McpSessionRow $s))
+        }
+        $token = if ($page.PSObject.Properties['continuationToken']) { [string]$page.continuationToken } else { '' }
+    } while ($token -and -not $older)
+    $names = @{}; foreach ($p in $playbooks) { $names[$p.PlaybookKey] = $p.Playbook }
+    foreach ($s in $sessions) {
+        $name = if ($names[$s.PlaybookKey]) { $names[$s.PlaybookKey] } elseif ($s.PlaybookKey) { '{0} (no longer listed)' -f ((Get-Culture).TextInfo.ToTitleCase(($s.PlaybookKey -replace '-', ' ')) -replace '^(\w+)', '$1') } else { '' }
+        $s | Add-Member -NotePropertyName Playbook -NotePropertyValue $name -Force
+    }
+    foreach ($p in $playbooks) {
+        $runs = @($sessions | Where-Object PlaybookKey -eq $p.PlaybookKey)
+        $p.Sessions = $runs.Count
+        $p.Manual = @($runs | Where-Object StartedHow -eq 'Manual').Count
+        $p.NotRecorded = @($runs | Where-Object StartedHow -eq 'Not recorded').Count
+        $p.Automated = $runs.Count - $p.Manual - $p.NotRecorded
+        $p.LastRun = "$(@($runs | Sort-Object Created -Descending | Select-Object -First 1).Created)"
+    }
+    [pscustomobject]@{ Playbooks = $playbooks; Sessions = @($sessions) }
+}
+
+# Session rows from the observability records with the playbook, start method, status and inputs added where the MCP server
+# returned the session.
+function Merge-SessionPlaybook {
+    param([object[]]$Rows, [object[]]$McpSessions)
+    $byId = @{}; foreach ($m in @($McpSessions | Where-Object { $_ })) { $byId["$($m.SessionId)".ToLowerInvariant()] = $m }
+    foreach ($r in @($Rows | Where-Object { $_ })) {
+        $m = $byId["$($r.SessionId)".ToLowerInvariant()]
+        $o = [ordered]@{ Started = $r.Started; Playbook = "$($m.Playbook)"; StartedHow = "$($m.StartedHow)"; Status = "$($m.Status)"; Inputs = "$($m.Inputs)" }
+        foreach ($p in $r.PSObject.Properties) { if (-not $o.Contains($p.Name)) { $o[$p.Name] = $p.Value } }
+        [pscustomobject]$o
+    }
+}
+
 # A message's content as text: structured content is kept as JSON.
 function ConvertTo-MessageText {
     param([object]$Content)
@@ -1678,6 +1777,16 @@ function Get-HomeCards {
         $apps = @($rows | Select-Object -ExpandProperty Application -ErrorAction SilentlyContinue | Select-Object -Unique)
         (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' }))
     }
+    # Playbooks need the MCP sign-in, so this card waits for the user instead of showing Loading.
+    if ($Data.ContainsKey('playbooks') -or $Errors.ContainsKey('playbooks')) {
+        & $card 'playbooks' 'Playbooks' 'Playbooks' {
+            param($rows)
+            $sessions = ($rows | ForEach-Object { ConvertTo-Number $_.Sessions } | Measure-Object -Sum).Sum
+            $top = @($rows | Sort-Object { ConvertTo-Number $_.Sessions } -Descending | Select-Object -First 1)
+            (Format-Count $rows.Count), ('{0} sessions in the period; most run: {1} ({2})' -f (Format-Count $sessions), $top[0].Playbook, $top[0].Sessions)
+        }
+    }
+    else { [pscustomobject]@{ Key = 'playbooks'; Title = 'Playbooks'; Value = '-'; Note = 'Select to load them from the Perception MCP server (browser sign-in)'; Target = 'Playbooks' } }
     & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' {
         param($rows)
         (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents'
@@ -2039,6 +2148,7 @@ STYLES
         <RadioButton x:Name="NavHome" Content="Home" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
         <RadioButton x:Name="NavSessions" Content="Sessions" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavAgents" Content="Agents" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavPlaybooks" Content="Playbooks" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavActivity" Content="Activity" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavChanges" Content="Changes" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavHunting" Content="Hunting" GroupName="nav" Style="{StaticResource Nav}"/>
@@ -2058,6 +2168,7 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every session in the period, from the Agent 365 observability records. Double-click a session for its timeline, tools and evidence pack."/>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="SessionPlaybooks" Content="Load playbooks" Style="{StaticResource Btn}"/>
             <Button x:Name="OpenSession" Content="Details..." Style="{StaticResource Btn}"/>
             <Button x:Name="OpenDefender" Content="Open in Defender" Style="{StaticResource Btn}"/>
             <Button x:Name="ExportSessions" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
@@ -2089,6 +2200,23 @@ STYLES
         </DockPanel>
         <DataGrid x:Name="AgentDetail" DockPanel.Dock="Bottom" Height="240" Margin="0,10,0,0"/>
         <DataGrid x:Name="AgentGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PagePlaybooks" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Playbooks" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Every Perception playbook with the agents it runs and the inputs it takes, and how many sessions in the period ran it, started by a person or automatically. Read from the Perception MCP server with its read tools only, after a sign-in in the browser; no hunting or audit record names the playbook."/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="PlaybookLoad" Content="Load playbooks" Style="{StaticResource Btn}"/>
+            <Button x:Name="PlaybookSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
+            <Button x:Name="PlaybookOpen" Content="Open in Defender" Style="{StaticResource Btn}"/>
+            <Button x:Name="PlaybookExport" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBox x:Name="PlaybookSearch" Width="280" ToolTip="Search every column, for example an agent name"/>
+            <TextBlock x:Name="PlaybookCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+        </DockPanel>
+        <DataGrid x:Name="PlaybookGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageActivity" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Activity" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
@@ -2341,6 +2469,7 @@ function Open-CardTarget {
     if ($view -and $script:Ui["${page}View"]) { $script:Ui["${page}View"].SelectedItem = $view }
     $nav = $script:Ui["Nav$page"]
     if ($nav -and $nav.PSObject.Properties.Name -contains 'IsChecked' -and -not $nav.IsChecked) { $nav.IsChecked = $true } else { Select-ConsolePage $page }
+    if ($page -eq 'Playbooks' -and -not @($script:PlaybookRows).Count) { Start-PlaybookLoad }
 }
 
 function Show-HomeCards {
@@ -2358,7 +2487,7 @@ function Show-HomeCards {
     }
 }
 
-$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Activity', 'Changes', 'Hunting', 'Coverage')
+$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Activity', 'Changes', 'Hunting', 'Coverage')
 
 function Select-ConsolePage {
     param([string]$Name)
@@ -2367,6 +2496,49 @@ function Select-ConsolePage {
         if ($p -eq $Name -and -not $script:Ui["Nav$p"].IsChecked) { $script:Ui["Nav$p"].IsChecked = $true }
     }
     if ($Name -in 'Activity', 'Changes') { Show-QueryView $Name }
+}
+
+# Playbooks page and the playbook columns on the Sessions page, loaded on request because they need the MCP sign-in.
+$script:PlaybookRows = @()
+$script:McpSessionRows = @()
+
+function Show-PlaybookList {
+    $rows = @(Select-MatchingRows -Rows $script:PlaybookRows -Text $script:Ui.PlaybookSearch.Text)
+    $script:Ui.PlaybookGrid.ItemsSource = $rows
+    $script:Ui.PlaybookCount.Text = if (@($script:PlaybookRows).Count) { '{0:N0} of {1:N0} playbooks' -f $rows.Count, @($script:PlaybookRows).Count } else { 'Select Load playbooks to read them from the Perception MCP server.' }
+}
+
+function Start-PlaybookLoad {
+    $script:PlaybookDays = Get-PeriodDays
+    $load = {
+        Set-ConsoleStatus 'Reading playbooks and session playbooks from the Perception MCP server...'
+        Start-ConsoleWork -Label 'playbooks' -Command 'Get-PlaybookData' -Arguments @{ Days = $script:PlaybookDays } -OnDone {
+            param($out, $err)
+            if ($err) { $script:DataErrors['playbooks'] = $err; Show-HomeCards; Set-ConsoleStatus "Playbooks could not be read: $err"; return }
+            $data = @($out)[-1]
+            $script:PlaybookRows = @($data.Playbooks)
+            $script:McpSessionRows = @($data.Sessions)
+            $script:Data['playbooks'] = @($script:PlaybookRows); $script:DataErrors.Remove('playbooks'); Show-HomeCards
+            if (@($script:SessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
+            Show-PlaybookList; Show-SessionList
+            Set-ConsoleStatus ('{0} playbooks; {1} sessions in the period named their playbook.' -f @($script:PlaybookRows).Count, @($script:McpSessionRows).Count)
+        }
+    }
+    if ($script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { & $load; return }
+    Set-ConsoleStatus 'Sign in for the Perception MCP server in the browser page that opens...'
+    Start-ConsoleWork -Label 'playbooks sign-in' -Command 'Get-McpTokenInfo' -Arguments @{ Tenant = $script:ContextInfo.TenantId } -Context $load -OnDone {
+        param($out, $err, $next)
+        if ($err) { Set-ConsoleStatus "No playbooks: $err"; return }
+        $script:McpToken = @($out)[-1]
+        & $next
+    }
+}
+
+function Open-PlaybookSessions {
+    $row = $script:Ui.PlaybookGrid.SelectedItem
+    if (-not $row) { Set-ConsoleStatus 'Select a playbook first.'; return }
+    $script:Ui.SessionSearch.Text = $row.Playbook
+    Select-ConsolePage 'Sessions'
 }
 
 function Show-SessionList {
@@ -2488,7 +2660,12 @@ function Show-AgentDetail {
     if (-not $row) { $script:Ui.AgentDetail.ItemsSource = $null; return }
     $raw = @($script:Data['inventory'] | Where-Object { $_.AgentName -eq $row.Agent -and "$($_.EntraAgentID)" -eq "$($row.EntraAgentId)" }) | Select-Object -First 1
     if (-not $raw) { $raw = $row }
-    $script:Ui.AgentDetail.ItemsSource = @($raw.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = ConvertTo-ListText $_.Value } })
+    $fields = @($raw.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = ConvertTo-ListText $_.Value } })
+    if (@($script:PlaybookRows).Count) {
+        $plays = @($script:PlaybookRows | Where-Object { ", $($_.Agents)," -like "*, $($row.Agent),*" } | ForEach-Object { $_.Playbook })
+        $fields = @([pscustomobject]@{ Field = 'Playbooks'; Value = $(if ($plays) { $plays -join ', ' } else { 'None of the listed playbooks' }) }) + $fields
+    }
+    $script:Ui.AgentDetail.ItemsSource = $fields
 }
 
 function Open-AgentActivity {
@@ -2549,16 +2726,23 @@ function Copy-QueryToDefender {
 function Start-ConsoleRefresh {
     $days = Get-PeriodDays
     $script:Data = @{}; $script:DataErrors = @{}
+    if (@($script:PlaybookRows).Count) { $script:Data['playbooks'] = @($script:PlaybookRows) }
     $script:SessionRows = @()
     Show-HomeCards
     Show-SessionList
     $script:Ui.AgentWork.ItemsSource = $null
     $script:ViewCache = @{}
+    # Playbook counts follow the period: read them again when they were loaded and the MCP sign-in is still valid.
+    if (@($script:PlaybookRows).Count -and $script:PlaybookDays -ne $days -and $script:McpToken -and $script:McpToken.ExpiresOn -gt (Get-Date).ToUniversalTime().AddMinutes(5)) { $script:McpSessionRows = @(); Start-PlaybookLoad }
     foreach ($page in 'Activity', 'Changes') { if ($script:Ui["Page$page"].Visibility -eq 'Visible') { Show-QueryView $page } }
     $onData = {
         param($out, $err, $ctx)
         if ($err) { $script:DataErrors[$ctx] = $err } else { $script:Data[$ctx] = @($out) }
-        if ($ctx -eq 'sessions' -and -not $err) { $script:SessionRows = @(ConvertTo-SessionListRow @($out)); Show-SessionList }
+        if ($ctx -eq 'sessions' -and -not $err) {
+            $script:SessionRows = @(ConvertTo-SessionListRow @($out))
+            if (@($script:McpSessionRows).Count) { $script:SessionRows = @(Merge-SessionPlaybook -Rows $script:SessionRows -McpSessions $script:McpSessionRows) }
+            Show-SessionList
+        }
         if ($ctx -eq 'inventory' -and -not $err) { $script:AgentRows = @(ConvertTo-AgentListRow @($out)); Show-AgentList; Update-AgentFilters }
         if ($ctx -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
         Show-HomeCards
@@ -2749,6 +2933,13 @@ function Show-Console {
     $script:Ui.SessionGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenSession.Add_Click({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
+    $script:Ui.NavPlaybooks.Add_Checked({ Invoke-ConsoleAction 'Open Playbooks' { Select-ConsolePage 'Playbooks'; Show-PlaybookList } })
+    $script:Ui.PlaybookLoad.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
+    $script:Ui.SessionPlaybooks.Add_Click({ Invoke-ConsoleAction 'Load playbooks' { Start-PlaybookLoad } })
+    $script:Ui.PlaybookSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search playbooks' { Show-PlaybookList } })
+    $script:Ui.PlaybookSessions.Add_Click({ Invoke-ConsoleAction 'Playbook sessions' { Open-PlaybookSessions } })
+    $script:Ui.PlaybookOpen.Add_Click({ Invoke-ConsoleAction 'Open playbook in Defender' { $r = $script:Ui.PlaybookGrid.SelectedItem; if ($r -and $r.PortalLink) { Open-Url $r.PortalLink } } })
+    $script:Ui.PlaybookExport.Add_Click({ Invoke-ConsoleAction 'Export playbooks' { Save-GridRows -Rows (Get-GridRows $script:Ui.PlaybookGrid) -Name 'perception-playbooks.csv' } })
     $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows (Get-GridRows $script:Ui.SessionGrid) -Name 'perception-sessions.csv' } })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
