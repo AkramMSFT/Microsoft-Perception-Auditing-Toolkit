@@ -1,0 +1,26 @@
+// The risk indicators Defender keeps on each Project Perception agent in the Agent 365 registry, one row per agent and indicator: severity, title, whether it is active, an exposure or a blast-radius indicator, its description, the evidence behind it, when it was last updated, and related recommendations
+// Evidence can name people, such as the owner of an agent whose account is confirmed compromised; treat the output as sensitive. Set activeOnly to false to include indicators that are no longer active
+let window = 30d;
+let agentName = "";
+let activeOnly = true;
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+AgentsInfo
+| where Timestamp > ago(window)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isempty(agentName) or Name == agentName
+| mv-expand kind=array Indicator = RiskIndicators
+| extend IndicatorId = tostring(Indicator[0]), r = Indicator[1]
+| where IndicatorId != "@odata.type" and isnotempty(tostring(r['title']))
+| extend Active = tobool(r['isActive'])
+| where not(activeOnly) or Active
+| mv-expand Evidence = r['displayEvidence'] to typeof(string)
+| extend e = parse_json(Evidence)
+| summarize Evidence = strcat_array(make_list_if(strcat(tostring(e['title']), ": ", tostring(e['text'])), isnotempty(Evidence)), "; ")
+    by AgentName = Name, Platform, Severity = tostring(r['severity']), Title = tostring(r['title']), Active,
+       Kind = case(tobool(r['isExposure']) and tobool(r['isBlastRadius']), "Exposure and blast radius", tobool(r['isExposure']), "Exposure", tobool(r['isBlastRadius']), "Blast radius", ""),
+       Description = tostring(r['description']), LastUpdated = todatetime(r['lastUpdatedDateTime']), RelatedRecommendations = strcat_array(r['relatedRecommendations'], ", "),
+       IndicatorId, RegistryAgentId = tostring(AgentId)
+| extend SeverityRank = case(Severity == "High", 1, Severity == "Medium", 2, Severity == "Low", 3, 4)
+| order by AgentName asc, SeverityRank asc, Title asc
+| project-away SeverityRank

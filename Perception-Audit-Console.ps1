@@ -148,7 +148,7 @@ $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
 $script:CollectQueries = @(
     'perception-agent-inventory', 'perception-agent-tool-spans', 'perception-agent-tool-failures', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
     'perception-agent-actions-beyond-tools', 'perception-agent-signins', 'perception-agent-setup-and-role-changes',
-    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-reads-and-changes', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
+    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-reads-and-changes', 'perception-agent-risk-indicators', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
     'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption'
 )
 # Perception is billed by agent outcome. Each outcome-producing agent and the outcome one completed run of it counts as.
@@ -1788,6 +1788,7 @@ function Get-QueryViews {
     $views = @(
         [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call and what failed: the Defender data tool run behind it, with its failure reason and input (such as a hunting query with an unknown column, an invalid IP address or a file not found), or the Microsoft Graph requests made while it ran, with the object and status. The tool records hold only a generic error, so these are matched by agent, tool and time; when tools run in parallel a match can belong to another call.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Risk indicators per agent'; Query = 'perception-agent-risk-indicators'; AgentParameter = $true; MaxDays = 30; Note = 'The risk indicators Defender keeps on each agent in the Agent 365 registry: severity, title, whether it is an exposure (a weakness, such as a compromised owner) or blast radius (how much harm misuse could do, such as a critical resource), the description, the evidence behind it and when it was last updated. Evidence can name people. Defender shows the same indicators on the agent''s page in the Agent 365 inventory.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; Command = 'Invoke-ObjectsTouchedQuery'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph: its name and real type (ObjectKind), what was asked of it, and whether it worked. Names come from the Defender exposure graph, then from Microsoft Graph when you can read the directory (NameSource). FailureMeaning explains failures, such as an agent identity blueprint looked up as a service principal; "(not in the directory)" means the id does not exist. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
@@ -2073,11 +2074,12 @@ STYLES
       </DockPanel>
       <DockPanel x:Name="PageAgents" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Agents" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field."/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field, or Its risks for what each risk indicator means and the evidence behind it. Platform is the registry's label: agents first released in Security Copilot still show Microsoft Security Copilot there, while their activity records say Perception."/>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
             <Button x:Name="AgentActivity" Content="Its activity" Style="{StaticResource Btn}"/>
             <Button x:Name="AgentSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
+            <Button x:Name="AgentRisks" Content="Its risks" Style="{StaticResource Btn}"/>
             <Button x:Name="AgentExport" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
           </StackPanel>
           <StackPanel Orientation="Horizontal">
@@ -2497,6 +2499,16 @@ function Open-AgentActivity {
     Select-ConsolePage 'Activity'
 }
 
+# The risk indicators of the selected agent, with their descriptions and evidence.
+function Open-AgentRisks {
+    $row = $script:Ui.AgentGrid.SelectedItem
+    if (-not $row) { Set-ConsoleStatus 'Select an agent first.'; return }
+    Update-AgentFilters
+    $script:Ui.ActivityView.SelectedItem = 'Risk indicators per agent'
+    $script:Ui.ActivityAgent.SelectedItem = $row.Agent
+    Select-ConsolePage 'Activity'
+}
+
 function Open-AgentSessions {
     $row = $script:Ui.AgentGrid.SelectedItem
     if (-not $row) { Set-ConsoleStatus 'Select an agent first.'; return }
@@ -2720,6 +2732,7 @@ function Show-Console {
     $script:Ui.AgentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select agent' { Show-AgentDetail } })
     $script:Ui.AgentActivity.Add_Click({ Invoke-ConsoleAction 'Agent activity' { Open-AgentActivity } })
     $script:Ui.AgentSessions.Add_Click({ Invoke-ConsoleAction 'Agent sessions' { Open-AgentSessions } })
+    $script:Ui.AgentRisks.Add_Click({ Invoke-ConsoleAction 'Agent risks' { Open-AgentRisks } })
     $script:Ui.AgentExport.Add_Click({ Invoke-ConsoleAction 'Export agents' { Save-GridRows -Rows (Get-GridRows $script:Ui.AgentGrid) -Name 'perception-agents.csv' } })
     $script:Ui.QueryList.ItemsSource = @(Get-QueryCatalog)
     $script:Ui.QueryList.Add_SelectionChanged({ Invoke-ConsoleAction 'Select query' { Show-SelectedQuery } })
