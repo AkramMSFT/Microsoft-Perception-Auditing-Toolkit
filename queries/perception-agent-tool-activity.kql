@@ -1,19 +1,19 @@
 // Tool calls made by Project Perception agents per agent and tool: calls, failures, calls started without completing, duration, and the APIs reached
-// Includes agent users whose display name is still the UPN, labelled unresolved, because they cannot be tied to an agent name
+// Agent users whose display name is still the UPN are left out: they cannot be tied to an agent
 let window = 30d;
 let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
 let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| where isempty(AgentName) or AgentName in (perceptionAgentNames)
+| where AgentName in (perceptionAgentNames)
 | project AccountObjectId, AgentName;
 CloudAppEvents
 | where Timestamp > ago(window) and ActionType in ("SentinelAIToolRunStarted", "SentinelAIToolRunCompleted")
 | where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
 | join kind=inner agentUsers on AccountObjectId
 | extend d = RawEventData
-| extend AgentName = iff(isempty(AgentName), strcat("Unresolved agent user ", AccountObjectId), AgentName), Tool = tostring(d.ToolName),
+| extend Tool = tostring(d.ToolName),
          Completed = ActionType == "SentinelAIToolRunCompleted", Failure = tostring(d.FailureReason), DurationMs = tolong(d.ExecutionDuration),
          ApiHost = tostring(parse_url(tostring(d.APIsCalled[0])).Host)
 | summarize Started = countif(not(Completed)), Calls = countif(Completed), Failed = countif(Completed and isnotempty(Failure)), AvgDurationMs = toint(avgif(DurationMs, Completed)),

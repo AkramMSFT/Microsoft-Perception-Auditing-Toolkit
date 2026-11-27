@@ -7,7 +7,7 @@ let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| where isempty(AgentName) or AgentName in (perceptionAgentNames)
+| where AgentName in (perceptionAgentNames)
 | where isempty(agentName) or AgentName == agentName
 | project AccountObjectId, AgentName;
 CloudAppEvents
@@ -15,7 +15,7 @@ CloudAppEvents
 | where tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
 | join kind=inner agentUsers on AccountObjectId
 | extend d = RawEventData
-| project Timestamp, AgentName = iff(isempty(AgentName), "Unresolved agent user", AgentName), AgentUserId = AccountObjectId, AgentUserUpn = tostring(d.UserId),
+| project Timestamp, AgentName, AgentUserId = AccountObjectId, AgentUserUpn = tostring(d.UserId),
           Tool = tostring(d.ToolName), ToolId = tostring(d.ToolID), Interface = tostring(d.Interface), ApisCalled = d.APIsCalled, InputParameters = tostring(d.InputParameters),
           TablesRead = d.TablesRead, DatabasesRead = d.DatabasesRead, DataScanned = tolong(d.DataScanned), DurationMs = tolong(d.ExecutionDuration),
           FailureReason = tostring(d.FailureReason), IPAddress, ReportId

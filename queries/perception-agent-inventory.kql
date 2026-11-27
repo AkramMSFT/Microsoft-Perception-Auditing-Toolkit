@@ -1,5 +1,5 @@
 // Project Perception agents: registry record, active risk indicators, Entra agent identity and blueprint, the agent user that acts for each agent, its activity in the window, and the tool calls of its agent identity from the Agent 365 observability records
-// Agent users carry no reference to their agent identity, so they are matched on display name "<agent> (Security Copilot)"; agent users whose display name is still the UPN are listed as unresolved
+// Agent users carry no reference to their agent identity, so they are matched on display name "<agent> (Security Copilot)"; agent users whose display name is still the UPN are left out, because they cannot be tied to an agent
 let window = 30d;
 let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
 let registry = AgentsInfo
@@ -33,15 +33,11 @@ let matched = registry
 | project-away RegistryAgentId1
 | join kind=leftouter (agentUsers | where isnotempty(AgentName)) on AgentName
 | project-away AgentName1;
-let unresolved = agentUsers
-| where isempty(AgentName)
-| join kind=inner activity on AgentUserId
-| project AgentName = "Unresolved agent user", AgentUserId, AgentUserUpn, AgentUserEnabled, AgentUserCreated, AgentUserGroups;
 let unregistered = agentUsers
 | where AgentName in (perceptionAgentNames)
 | join kind=leftanti registry on AgentName
 | project AgentName, AgentUserId, AgentUserUpn, AgentUserEnabled, AgentUserCreated, AgentUserGroups;
-union matched, unresolved, unregistered
+union matched, unregistered
 | join kind=leftouter activity on AgentUserId
 | project-away AgentUserId1
 | join kind=leftouter agentTools on EntraAgentID
@@ -49,7 +45,6 @@ union matched, unresolved, unregistered
 | extend FirstActivity = iff(isnull(FirstActivity) or FirstAgentToolCall < FirstActivity, FirstAgentToolCall, FirstActivity),
          LastActivity = iff(isnull(LastActivity) or LastAgentToolCall > LastActivity, LastAgentToolCall, LastActivity)
 | extend Coverage = case(
-    AgentName == "Unresolved agent user", "Acting agent user with no display name; not linked to a registry entry",
     isempty(RegistryAgentId), "Agent user with no registry record",
     isempty(AgentUserId), "Registry entry with no agent user matched by name",
     isempty(LastActivity), "No activity in window",

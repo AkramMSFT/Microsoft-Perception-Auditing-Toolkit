@@ -148,7 +148,7 @@ $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
 $script:CollectQueries = @(
     'perception-agent-inventory', 'perception-agent-tool-spans', 'perception-agent-tool-failures', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
     'perception-agent-actions-beyond-tools', 'perception-agent-signins', 'perception-agent-setup-and-role-changes',
-    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
+    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-reads-and-changes', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
     'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption'
 )
 # Perception is billed by agent outcome. Each outcome-producing agent and the outcome one completed run of it counts as.
@@ -1425,13 +1425,44 @@ function Add-ObjectName {
     @($Rows)
 }
 
+# Incident and alert names for the objects view, from Microsoft Graph. Graph throttles both, so Add-ObjectAlertName names them
+# after the view shows.
+function Add-SecurityObjectName {
+    param([object[]]$Rows, [string[]]$Types = @('incidents'))
+    $requests = @{}
+    foreach ($row in @($Rows | Where-Object { $null -ne $_ -and -not "$($_.ObjectName)" -and $Types -contains "$($_.ObjectType)" })) {
+        $id = [uri]::EscapeDataString("$($row.ObjectId)")
+        $requests["$($row.ObjectType)|$($row.ObjectId)"] = if ($row.ObjectType -eq 'incidents') { "/security/incidents/${id}?`$select=displayName" } else { "/security/alerts_v2/${id}?`$select=title" }
+    }
+    $found = if ($requests.Count) { Invoke-GraphBatch $requests } else { @{} }
+    foreach ($row in @($Rows | Where-Object { $null -ne $_ })) {
+        $b = $found["$($row.ObjectType)|$($row.ObjectId)"]
+        if ($b) {
+            $row.ObjectName = "$(@($b.title, $b.displayName) | Where-Object { $_ } | Select-Object -First 1)"
+            $row.ObjectKind = if ($row.ObjectType -eq 'incidents') { 'incident' } else { 'alert' }
+            $row | Add-Member -NotePropertyName NameSource -NotePropertyValue 'Microsoft Graph' -Force
+        }
+    }
+    @($Rows)
+}
+
+function Add-ObjectAlertName {
+    param([object[]]$Rows)
+    try { Add-SecurityObjectName -Rows $Rows -Types 'incidents', 'alerts_v2' }
+    catch { Write-Verbose "Alert names from Graph not available: $($_.Exception.Message)"; @($Rows) }
+}
+
 function Invoke-ObjectsTouchedQuery {
     param([string]$Name, [hashtable]$Parameters = @{})
     $rows = @(Invoke-NamedQuery -Name $Name -Parameters $Parameters)
     if (-not $rows -or $rows[0].PSObject.Properties.Name -notcontains 'ObjectId') { return $rows }
-    try { $found = Get-DirectoryObjectName -Ids @($rows | ForEach-Object { "$($_.ObjectId)" }) }
-    catch { Write-Verbose "Object names from Graph not available: $($_.Exception.Message)"; return $rows }
-    Add-ObjectName -Rows $rows -Found $found
+    try {
+        $directoryIds = @($rows | Where-Object { $_.ObjectType -notin 'incidents', 'alerts_v2' } | ForEach-Object { "$($_.ObjectId)" })
+        $found = if ($directoryIds.Count) { Get-DirectoryObjectName -Ids $directoryIds } else { @{} }
+        $rows = Add-ObjectName -Rows $rows -Found $found
+    }
+    catch { Write-Verbose "Object names from Graph not available: $($_.Exception.Message)" }
+    @($rows)
 }
 
 # Several Graph reads in one request, 20 at a time. Returns each response body by the key it was asked under; reads that fail
@@ -1622,13 +1653,13 @@ function Get-HomeCards {
         $people = @($rows | ForEach-Object { (ConvertTo-ListText $_.StartedBy) -split ',\s*' } | Where-Object { $_ } | Select-Object -Unique)
         (Format-Count $people.Count), 'Distinct users who started a session'
     }
-    & $card 'consumption' 'Model calls' 'Home' {
+    & $card 'consumption' 'Model calls' 'Sessions' {
         param($rows)
         $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ModelCalls } | Measure-Object -Sum).Sum
         $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedModelCalls } | Measure-Object -Sum).Sum
         (Format-Count $calls), ('{0} failed' -f (Format-Count $failed))
     }
-    & $card 'consumption' 'Tool calls' 'Home' {
+    & $card 'consumption' 'Tool calls' 'Activity|All tool calls per agent' {
         param($rows)
         $calls = ($rows | ForEach-Object { ConvertTo-Number $_.ToolCalls } | Measure-Object -Sum).Sum
         $mcp = ($rows | ForEach-Object { ConvertTo-Number $_.McpToolCalls } | Measure-Object -Sum).Sum
@@ -1641,13 +1672,13 @@ function Get-HomeCards {
         $risky = @($agents | Where-Object { (ConvertTo-ListText $_.ActiveRiskIndicators) -ne '' })
         (Format-Count $agents.Count), ('{0} with an active risk indicator' -f $risky.Count)
     }
-    & $card 'mcpClients' 'MCP and API clients' 'Activity' {
+    & $card 'mcpClients' 'MCP and API clients' 'Activity|MCP and API clients' {
         param($rows)
         $users = @($rows | Select-Object -ExpandProperty User -ErrorAction SilentlyContinue | Select-Object -Unique)
         $apps = @($rows | Select-Object -ExpandProperty Application -ErrorAction SilentlyContinue | Select-Object -Unique)
         (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' }))
     }
-    & $card 'policyChanges' 'Changes made by agents' 'Changes' {
+    & $card 'policyChanges' 'Changes made by agents' 'Changes|Changes made by agents' {
         param($rows)
         (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents'
     }
@@ -1756,7 +1787,7 @@ function Get-QueryViews {
     param([string]$Page)
     $views = @(
         [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
-        [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call, with the Microsoft Graph requests the agent identity made while the tool ran: the object a failed lookup was about and the status Graph returned. The tool records hold only a generic error, so the object is matched by time; when tools run in parallel a request can belong to another call.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call and what failed: the Defender data tool run behind it, with its failure reason and input (such as a hunting query with an unknown column, an invalid IP address or a file not found), or the Microsoft Graph requests made while it ran, with the object and status. The tool records hold only a generic error, so these are matched by agent, tool and time; when tools run in parallel a match can belong to another call.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; Command = 'Invoke-ObjectsTouchedQuery'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph: its name and real type (ObjectKind), what was asked of it, and whether it worked. Names come from the Defender exposure graph, then from Microsoft Graph when you can read the directory (NameSource). FailureMeaning explains failures, such as an agent identity blueprint looked up as a service principal; "(not in the directory)" means the id does not exist. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
@@ -1766,6 +1797,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Activity'; Label = 'Sign-ins'; Query = 'perception-agent-signins'; AgentParameter = $false; MaxDays = 30; Note = 'What each agent user and agent identity signed in to, failures and source addresses.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Perception API calls'; Query = 'perception-api-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Who listed, created or cancelled sessions, read them or downloaded outputs through the Perception API in Microsoft Graph.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Reads and changes per agent'; Query = 'perception-agent-reads-and-changes'; AgentParameter = $true; MaxDays = 30; Note = 'Whether each agent only read or also changed something, as far as the records show: Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user. Work done only through an agent''s own tools, such as the Web App Pen Test Agent''s requests to the application it tests, is not recorded.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users. Needs the AuditLogs and IntuneAuditLogs tables.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Conditional Access changes'; Query = 'perception-agent-conditional-access-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Every Conditional Access change with its actor; ByAgent marks those made by an agent. Needs the AuditLogs table.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Agent setup and role changes'; Query = 'perception-agent-setup-and-role-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who enabled, edited or removed an agent or its trigger, and which roles the agent user received.' }
@@ -2300,6 +2332,15 @@ function Save-GridRows {
     if ($dialog.ShowDialog()) { Export-Rows -Rows $Rows -Path $dialog.FileName; Set-ConsoleStatus "Exported $($Rows.Count) rows to $($dialog.FileName)" }
 }
 
+# A card opens its page, and on the Activity and Changes pages the view behind its number (Target "Page|View").
+function Open-CardTarget {
+    param([string]$Target)
+    $page, $view = $Target -split '\|', 2
+    if ($view -and $script:Ui["${page}View"]) { $script:Ui["${page}View"].SelectedItem = $view }
+    $nav = $script:Ui["Nav$page"]
+    if ($nav -and $nav.PSObject.Properties.Name -contains 'IsChecked' -and -not $nav.IsChecked) { $nav.IsChecked = $true } else { Select-ConsolePage $page }
+}
+
 function Show-HomeCards {
     $panel = $script:Ui.Cards
     $panel.Children.Clear()
@@ -2310,7 +2351,7 @@ function Show-HomeCards {
         $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Value; FontSize = 26; FontWeight = 'SemiBold'; Foreground = '#1F2937'; Margin = '0,4,0,2' })) | Out-Null
         $stack.Children.Add((New-Object Windows.Controls.TextBlock -Property @{ Text = $c.Note; Foreground = '#6B7280'; TextWrapping = 'Wrap' })) | Out-Null
         $border.Child = $stack
-        $border.Add_MouseLeftButtonUp({ param($s) Select-ConsolePage $s.Tag })
+        $border.Add_MouseLeftButtonUp({ param($s) Invoke-ConsoleAction "Open $($s.Tag)" { Open-CardTarget $s.Tag } })
         $panel.Children.Add($border) | Out-Null
     }
 }
@@ -2364,12 +2405,13 @@ function Show-QueryView {
         if ($err) { $script:ViewCache[$ctx.Key] = @([pscustomobject]@{ Error = (Get-HuntingFailureText -Name $ctx.Query -Message $err) }) }
         else { $script:ViewCache[$ctx.Key] = @($out) }
         Show-QueryViewRows $ctx.Page
-        $unnamed = @($out | Where-Object { $null -ne $_ -and $_.PSObject.Properties.Name -contains 'ItemType' -and $_.ItemType -eq 'Alert' -and -not "$($_.ItemName)" })
-        if (-not $err -and $ctx.Query -eq 'perception-agent-work-items' -and $unnamed.Count) {
-            Set-ConsoleStatus ("Naming {0:N0} alerts from Microsoft Graph in the background; the grid fills in when done." -f $unnamed.Count)
-            Start-ConsoleWork -Label "alert names ($($unnamed.Count))" -Command 'Add-AlertName' -Arguments @{ Rows = @($out) } -Context $ctx -OnDone {
+        $unnamed = @($out | Where-Object { $null -ne $_ -and (($_.PSObject.Properties.Name -contains 'ItemType' -and $_.ItemType -eq 'Alert' -and -not "$($_.ItemName)") -or ($_.PSObject.Properties.Name -contains 'ObjectType' -and $_.ObjectType -in 'alerts_v2', 'incidents' -and -not "$($_.ObjectName)")) })
+        $namer = @{ 'perception-agent-work-items' = 'Add-AlertName'; 'perception-agent-objects-touched' = 'Add-ObjectAlertName' }[$ctx.Query]
+        if (-not $err -and $namer -and $unnamed.Count) {
+            Set-ConsoleStatus ("Naming {0:N0} alerts and incidents from Microsoft Graph in the background; the grid fills in when done." -f $unnamed.Count)
+            Start-ConsoleWork -Label "alert and incident names ($($unnamed.Count))" -Command $namer -Arguments @{ Rows = @($out) } -Context $ctx -OnDone {
                 param($named, $nameErr, $c)
-                if (-not $nameErr -and $named) { $script:ViewCache[$c.Key] = @($named); Show-QueryViewRows $c.Page; Set-ConsoleStatus 'Alert names filled in.' }
+                if (-not $nameErr -and $named) { $script:ViewCache[$c.Key] = @($named); Show-QueryViewRows $c.Page; Set-ConsoleStatus 'Alert and incident names filled in.' }
             }
         }
     }

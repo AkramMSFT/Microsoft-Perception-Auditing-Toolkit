@@ -14,7 +14,7 @@ let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend UserAgent = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| where UserAgent == "Unresolved agent user" or UserAgent in (perceptionAgentNames)
+| where UserAgent in (perceptionAgentNames)
 | project ActorId = tostring(AccountObjectId), UserAgent;
 union isfuzzy=true
  (AuditLogs
@@ -24,7 +24,7 @@ union isfuzzy=true
   | extend ActorId = iff(isnotempty(UserId), UserId, AppId)
   | lookup kind=leftouter agentApps on ActorId
   | lookup kind=leftouter agentUsers on ActorId
-  | extend Agent = coalesce(AppAgent, UserAgent, iff(Upn startswith "SecurityCopilotAgentUser-", "Unresolved agent user", ""))
+  | extend Agent = coalesce(AppAgent, UserAgent)
   | where isnotempty(Agent) or (not(perceptionOnly) and isnotempty(AgentType) and AgentType != "notAgentic")
   | project Timestamp = TimeGenerated, Source = "Entra audit", Service = LoggedByService, Category, Operation = OperationName,
             Agent = replace_regex(trim_end(@"\s*\(Security Copilot\)", coalesce(Agent, AppName, Upn)), @"([a-z])Agent$", @"\1 Agent"), ActorType = iff(isnotempty(UserId), strcat("Agent user (", AgentType, ")"), strcat("Agent identity (", AgentType, ")")),
@@ -36,7 +36,7 @@ union isfuzzy=true
   | extend ActorId = iff(isnotempty(ActorUserId), ActorUserId, ActorAppId)
   | lookup kind=leftouter agentApps on ActorId
   | lookup kind=leftouter agentUsers on ActorId
-  | extend Agent = coalesce(AppAgent, UserAgent, iff(ActorUpn startswith "SecurityCopilotAgentUser-", "Unresolved agent user", ""))
+  | extend Agent = coalesce(AppAgent, UserAgent)
   | where isnotempty(Agent)
   | project Timestamp = TimeGenerated, Source = "Intune audit", Service = "Intune", Category = tostring(P.Category), Operation = OperationName,
             Agent, ActorType = iff(isnotempty(ActorUpn), "Agent user", "Agent identity"),

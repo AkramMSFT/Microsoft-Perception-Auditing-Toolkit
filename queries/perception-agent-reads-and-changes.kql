@@ -1,0 +1,53 @@
+// Whether each Project Perception agent only read or also changed something, as far as the records show: Microsoft Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user, with the change requests and actions listed
+// Graph POST requests that only read (hunting queries, getByIds, batch, membership checks) count as reads. Work done only through an agent's own tools, such as the Web App Pen Test Agent's requests to the application it tests, is not in these records
+let window = 7d;
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let readPosts = @"/(security/runHuntingQuery|getByIds|\$batch|getMemberObjects|getMemberGroups|checkMemberGroups|checkMemberObjects|getAvailableExtensionProperties|search/query)/?$";
+let readActions = dynamic(["SentinelAIToolRunStarted", "SentinelAIToolRunCompleted", "CopilotInteraction", "AdminMailAccess", "Search", "KQLQueryCompleted", "FileAccessed", "MailItemsAccessed", "InvokeAgent", "ExecuteToolBySDK", "InferenceCall", "AISpanOutput"]);
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId = tostring(AccountObjectId)
+| extend AgentName = replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent")
+| where AgentName in (perceptionAgentNames) and (isempty(agentName) or AgentName == agentName)
+| project AccountObjectId, AgentName;
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d) and isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by ApplicationId = tostring(EntraAgentID)
+| where Name in (perceptionAgentNames) and (isempty(agentName) or Name == agentName)
+| project ApplicationId, AppAgentName = Name;
+let graph = GraphAPIAuditEvents
+| where Timestamp > ago(window)
+| where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentApps | project ApplicationId)))
+| lookup kind=leftouter agentUsers on AccountObjectId
+| lookup kind=leftouter agentApps on ApplicationId
+| extend AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
+| extend Path = replace_regex(replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/"), @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "{id}")
+| extend IsRead = RequestMethod == "GET" or (RequestMethod == "POST" and Path matches regex readPosts)
+| summarize GraphReads = countif(IsRead), GraphChanges = countif(not(IsRead)), ChangeRequests = make_set_if(strcat(RequestMethod, " ", Path, " ", toint(ResponseStatusCode)), not(IsRead), 10),
+    ReadMethods = make_set_if(RequestMethod, IsRead, 3) by AgentName;
+let audited = CloudAppEvents
+| where Timestamp > ago(window) and AccountObjectId in ((agentUsers | project AccountObjectId))
+| lookup kind=inner agentUsers on AccountObjectId
+| summarize DefenderToolRuns = countif(ActionType == "SentinelAIToolRunCompleted"), AuditedReads = countif(ActionType in (readActions) and ActionType !startswith "SentinelAIToolRun"),
+    OtherActions = countif(ActionType !in (readActions)), OtherActionTypes = make_set_if(ActionType, ActionType !in (readActions), 10) by AgentName;
+let toolCalls = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK" and tostring(RawEventData.ChannelName) == "PerceptionPlatform"
+| extend EntraAgentID = tostring(RawEventData.AgentId)
+| lookup kind=leftouter (AgentsInfo | where Timestamp > ago(30d) and isnotempty(EntraAgentID) | summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID)) on EntraAgentID
+| extend AgentName = coalesce(Name, replace_regex(replace_regex(tostring(RawEventData.AgentName), @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
+| where AgentName in (perceptionAgentNames) and (isempty(agentName) or AgentName == agentName)
+| summarize AgentToolCalls = count() by AgentName;
+toolCalls
+| join kind=fullouter graph on AgentName
+| extend AgentName = coalesce(AgentName, AgentName1)
+| join kind=fullouter audited on AgentName
+| extend AgentName = coalesce(AgentName, AgentName2)
+| project-away AgentName1, AgentName2
+| extend AgentToolCalls = coalesce(AgentToolCalls, 0), GraphReads = coalesce(GraphReads, 0), GraphChanges = coalesce(GraphChanges, 0), DefenderToolRuns = coalesce(DefenderToolRuns, 0),
+    AuditedReads = coalesce(AuditedReads, 0), OtherActions = coalesce(OtherActions, 0)
+| extend Verdict = case(GraphChanges == 0 and OtherActions == 0 and (GraphReads + DefenderToolRuns + AuditedReads) > 0, "Only reads recorded",
+                        GraphChanges == 0 and OtherActions == 0, "No reads or changes recorded; work is in its own tools",
+                        "Changes recorded; see ChangeRequests and OtherActionTypes")
+| project AgentName, Verdict, AgentToolCalls, GraphReads, GraphChanges, DefenderToolRuns, AuditedReads, OtherActions, ChangeRequests, OtherActionTypes, ReadMethods
+| order by AgentName asc

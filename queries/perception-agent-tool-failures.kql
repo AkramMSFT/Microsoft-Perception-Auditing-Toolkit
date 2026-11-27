@@ -1,11 +1,18 @@
-// Every failed tool call by a Project Perception agent, from the Agent 365 observability records, with the Microsoft Graph requests the agent identity made while the tool ran: which object a failed lookup was about and what Graph answered
-// The tool records carry only a generic error and no arguments, so the object comes from GraphAPIAuditEvents in the same agent identity and time span. Tools that do not call Graph (sandbox, file and Azure tools) show no requests
+// Every failed tool call by a Project Perception agent, from the Agent 365 observability records, with what failed: the Defender data tool run behind it, with its failure reason and input, and the Microsoft Graph requests the agent made while the tool ran, with the object and the status Graph returned
+// The tool records carry only a generic error and no arguments. A Defender data tool run (SentinelAIToolRunCompleted, by the agent user) is matched by agent, tool name, and time; Graph requests (GraphAPIAuditEvents, by the agent identity or the agent user) by agent and time. When tools run in parallel a match can belong to another call. Tools that call neither (sandbox, file, and Azure tools) show only the generic error
 let window = 7d;
 let agentName = "";
-let objectPath = @"^/(?:v1\.0|beta)/([A-Za-z0-9_]+(?:/directory/[A-Za-z]+)?)/([^/?]+)";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let objectPath = @"^/(?:v1\.0|beta)/([A-Za-z0-9_]+(?:/directory/[A-Za-z]+)?(?:/[A-Za-z0-9_]+)?)/([^/?]+)";
 let registry = AgentsInfo
 | where Timestamp > ago(30d) and isnotempty(EntraAgentID)
 | summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID);
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId = tostring(AccountObjectId)
+| extend AgentName = replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent")
+| where AgentName in (perceptionAgentNames)
+| project AccountObjectId, AgentName;
 let failures = CloudAppEvents
 | where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
 | extend d = RawEventData
@@ -16,23 +23,51 @@ let failures = CloudAppEvents
 | join kind=leftouter registry on EntraAgentID
 | extend AgentName = coalesce(Name, replace_regex(replace_regex(InternalName, @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where isempty(agentName) or AgentName == agentName
-| extend Started = todatetime(d.CreationTime), Ended = todatetime(d.CompletionTime)
-| project AgentName, Tool = tostring(d.ToolName), ToolType = tostring(d.ToolType), Started, Ended, DurationMs = datetime_diff("millisecond", Ended, Started),
-    Error, Session = tostring(d.SessionIdentity), ToolCallId = tostring(d.ToolId), EntraAgentID, InternalName;
-let agentIds = failures | distinct EntraAgentID;
+| extend Started = todatetime(d.CreationTime), Ended = todatetime(d.CompletionTime), Tool = tostring(d.ToolName)
+| project AgentName, Tool, ToolShort = tostring(split(Tool, "-")[-1]), ToolType = tostring(d.ToolType), Started, Ended, DurationMs = datetime_diff("millisecond", Ended, Started),
+    Error, Session = tostring(d.SessionIdentity), ToolCallId = tostring(d.ToolId), EntraAgentID, InternalName
+| extend Buckets = range(bin(Started - 5s, 1m), bin(Ended + 30s, 1m), 1m);
+let failureAgents = failures | distinct AgentName;
+let defenderRuns = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "SentinelAIToolRunCompleted"
+| lookup kind=inner agentUsers on AccountObjectId
+| where AgentName in (failureAgents)
+| extend d = RawEventData
+| extend Inputs = parse_json(tostring(d.InputParameters))
+| project RunTime = Timestamp, AgentName, ToolShort = tostring(d.ToolName), RunFailure = tostring(d.FailureReason),
+    RunInput = iff(isnotempty(tostring(Inputs.kqlQuery)), tostring(Inputs.kqlQuery), tostring(Inputs)), Bucket = bin(Timestamp, 1m);
+let runMatches = failures
+| mv-expand Bucket = Buckets to typeof(datetime)
+| join kind=inner defenderRuns on AgentName, ToolShort, Bucket
+| where RunTime between ((Started - 5s) .. (Ended + 30s))
+| summarize arg_min(abs(datetime_diff("millisecond", RunTime, Ended)), RunFailure, RunInput) by ToolCallId;
 let graph = GraphAPIAuditEvents
-| where Timestamp > ago(window) and isempty(AccountObjectId) and ApplicationId in (agentIds)
+| where Timestamp > ago(window)
+| where (isempty(AccountObjectId) and ApplicationId in ((failures | distinct EntraAgentID))) or AccountObjectId in ((agentUsers | project AccountObjectId))
+| lookup kind=leftouter agentUsers on AccountObjectId
+| lookup kind=leftouter (registry | project ApplicationId = EntraAgentID, AppAgentName = Name) on ApplicationId
+| extend AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
+| where AgentName in (failureAgents)
 | extend Path = replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/")
-| project GraphTime = Timestamp, EntraAgentID = ApplicationId, Request = strcat(RequestMethod, " ", Path), ObjectType = extract(objectPath, 1, Path), ObjectId = tolower(extract(objectPath, 2, Path)), Status = toint(ResponseStatusCode);
+| project GraphTime = Timestamp, AgentName, Request = strcat(RequestMethod, " ", Path), ObjectType = extract(objectPath, 1, Path), ObjectId = tolower(extract(objectPath, 2, Path)),
+    Status = toint(ResponseStatusCode), Bucket = bin(Timestamp, 1m);
+let graphMatches = failures
+| mv-expand Bucket = Buckets to typeof(datetime)
+| join kind=inner graph on AgentName, Bucket
+| where GraphTime between ((Started - 2s) .. (Ended + 2s))
+| summarize GraphRequests = count(), GraphFailed = countif(Status >= 400), FailedGraphRequests = make_set_if(strcat(Status, " ", Request), Status >= 400, 5),
+    Objects = make_set_if(strcat(ObjectType, " ", ObjectId), isnotempty(ObjectId), 5) by ToolCallId;
 failures
-| join kind=leftouter graph on EntraAgentID
-| where isnull(GraphTime) or GraphTime between ((Started - 2s) .. (Ended + 2s))
-| summarize GraphRequests = countif(isnotnull(GraphTime)), GraphFailed = countif(Status >= 400), FailedGraphRequests = make_set_if(strcat(Status, " ", Request), Status >= 400, 5),
-    Objects = make_set_if(strcat(ObjectType, " ", ObjectId), isnotempty(ObjectId), 5)
-    by AgentName, Tool, ToolType, Started, Ended, DurationMs, Error, Session, ToolCallId, InternalName
-| union (failures | join kind=leftanti (failures | join kind=inner graph on EntraAgentID | where GraphTime between ((Started - 2s) .. (Ended + 2s)) | distinct ToolCallId) on ToolCallId
-    | project AgentName, Tool, ToolType, Started, Ended, DurationMs, Error, Session, ToolCallId, InternalName, GraphRequests = 0, GraphFailed = 0, FailedGraphRequests = dynamic([]), Objects = dynamic([]))
-| summarize arg_max(GraphRequests, *) by ToolCallId
-| extend WhatFailed = case(GraphFailed > 0, strcat("Graph answered ", tostring(FailedGraphRequests[0])), GraphRequests > 0, "Graph requests worked; the tool failed after them", "No Graph request while the tool ran")
-| project Started, AgentName, Tool, WhatFailed, Objects, FailedGraphRequests, GraphRequests, GraphFailed, Error, DurationMs, ToolType, Session, ToolCallId, InternalName
+| project-away Buckets
+| join kind=leftouter runMatches on ToolCallId
+| join kind=leftouter graphMatches on ToolCallId
+| extend GraphRequests = coalesce(GraphRequests, 0), GraphFailed = coalesce(GraphFailed, 0)
+| extend FailureReason = case(
+    isnotempty(RunFailure), coalesce(extract(@"""message"":""([^""]+)""", 1, RunFailure), RunFailure),
+    GraphFailed > 0, strcat("Graph answered ", tostring(FailedGraphRequests[0])),
+    isnotempty(RunInput), "The Defender data tool run succeeded; the agent's tool failed after it",
+    GraphRequests > 0, "Graph requests worked; the tool failed after them",
+    "No Defender data tool run or Graph request while the tool ran; the record holds only the generic error")
+| extend WhatFailed = case(isnotempty(RunFailure) or isnotempty(RunInput), "Defender data tool", GraphRequests > 0, "Microsoft Graph", "Agent's own tool")
+| project Started, AgentName, Tool, WhatFailed, FailureReason, Input = substring(RunInput, 0, 2000), Objects, FailedGraphRequests, GraphRequests, GraphFailed, Error, DurationMs, ToolType, Session, ToolCallId, InternalName
 | order by Started desc

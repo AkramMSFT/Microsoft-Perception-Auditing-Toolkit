@@ -421,7 +421,7 @@ Describe 'Phase 4 pages' {
     It 'backs every Activity and Changes view with a bundled query' {
         foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }
         @(Get-QueryViews 'Activity').Count | Should -Be 11
-        @(Get-QueryViews 'Changes').Count | Should -Be 3
+        @(Get-QueryViews 'Changes').Count | Should -Be 4
     }
     It 'passes the agent only to queries that take one, and caps the period' {
         $calls = @(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-tool-calls')[0]
@@ -625,5 +625,19 @@ Describe 'Directory work items' {
         Mock Invoke-GraphBatch { @{} }
         $out = Add-WorkItemName -Rows @([pscustomobject]@{ ItemType = 'Group'; Item = 'aaaaaaaa-0000-0000-0000-00000000000c'; ItemName = ''; Detail = ''; Failed = 1 })
         $out[0].ItemName | Should -Be ''
+    }
+}
+
+Describe 'Home cards' {
+    It 'opens a page for every card, and the view behind the number where there is one' {
+        $data = @{ sessions = @(); consumption = @([pscustomobject]@{ ModelCalls = 1; FailedModelCalls = 0; ToolCalls = 2; McpToolCalls = 1; FailedToolCalls = 0 }); inventory = @(); mcpClients = @(); policyChanges = @() }
+        $cards = @(Get-HomeCards -Data $data -Errors @{})
+        foreach ($c in $cards) { $c.Target | Should -Not -Be 'Home' }
+        ($cards | Where-Object Title -eq 'Tool calls').Target | Should -Be 'Activity|All tool calls per agent'
+        ($cards | Where-Object Title -eq 'Model calls').Target | Should -Be 'Sessions'
+        foreach ($c in $cards | Where-Object { $_.Target -match '\|' }) {
+            $page, $view = $c.Target -split '\|', 2
+            @(Get-QueryViews $page | ForEach-Object Label) | Should -Contain $view
+        }
     }
 }

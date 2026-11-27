@@ -3,12 +3,12 @@
 let window = 7d;
 let agentName = "";
 let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let objectPath = @"^/(?:v1\.0|beta)/(incidents|alerts_v2|users|servicePrincipals|groups|devices|applications|directoryRoles|directoryRoleTemplates|directoryObjects|administrativeUnits|oauth2PermissionGrants|roleManagement/directory/roleAssignments|roleManagement/directory/roleDefinitions)/([^/]+)(/.*)?$";
+let objectPath = @"^/(?:v1\.0|beta)/(?:security/)?(incidents|alerts_v2|users|servicePrincipals|groups|devices|applications|directoryRoles|directoryRoleTemplates|directoryObjects|administrativeUnits|oauth2PermissionGrants|roleManagement/directory/roleAssignments|roleManagement/directory/roleDefinitions)/([^/]+)(/.*)?$";
 let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| where AgentName in (perceptionAgentNames)
 | where isempty(agentName) or AgentName == agentName
 | project AccountObjectId = tostring(AccountObjectId), AgentName;
 let agentApps = AgentsInfo
@@ -26,6 +26,10 @@ let names = ExposureGraphNodes
 | where isnotempty(ObjectId)
 | summarize arg_max(NodeLabel, NodeName) by ObjectId
 | project ObjectId, ObjectName = NodeName, ObjectKind = NodeLabel;
+let alertNames = AlertInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, Title) by ObjectId = tolower(AlertId)
+| project ObjectId, AlertTitle = Title;
 GraphAPIAuditEvents
 | where Timestamp > ago(window)
 | where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentApps | project ApplicationId)))
@@ -43,7 +47,9 @@ GraphAPIAuditEvents
     Changed = countif(RequestMethod in ("POST", "PATCH", "PUT", "DELETE")), FirstRequest = min(Timestamp), LastRequest = max(Timestamp)
     by AgentName, Caller, ObjectType, ObjectId
 | lookup kind=leftouter names on ObjectId
+| lookup kind=leftouter alertNames on ObjectId
+| extend ObjectName = coalesce(ObjectName, AlertTitle), ObjectKind = iff(isnotempty(AlertTitle), "alert", ObjectKind)
 | extend Outcome = case(Failed == 0, "Succeeded", Succeeded == 0, "Failed", "Some failed"),
-    FailureMeaning = case(Failed == 0, "", FailureCodes has "404" and isnotempty(ObjectKind) and isnotempty(tostring(kindOf[ObjectType])) and iff(ObjectKind in ("user", "group"), ObjectKind, "serviceprincipal") != tostring(kindOf[ObjectType]), strcat("Not found: the id is a ", ObjectKind, ", asked for as ", ObjectType), FailureCodes has "404", "Not found: the object no longer exists or the id is wrong", FailureCodes has "403", "Access denied: the agent's permissions do not cover it", FailureCodes has "400", "Bad request", "Request failed")
+    FailureMeaning = case(Failed == 0, "", FailureCodes has "404" and isnotempty(ObjectKind) and isnotempty(tostring(kindOf[ObjectType])) and iff(ObjectKind in ("user", "group"), ObjectKind, "serviceprincipal") != tostring(kindOf[ObjectType]), strcat("Not found: the id is a ", ObjectKind, ", asked for as ", ObjectType), FailureCodes has "404", "Not found: the object no longer exists or the id is wrong", FailureCodes has "403", "Access denied: the agent's permissions do not cover it", FailureCodes has "400", "Bad request", FailureCodes has_any ("500", "502", "503", "504"), "Graph service error or timeout; the same request may work later", FailureCodes has "429", "Throttled by Graph", "Request failed")
 | project AgentName, ObjectType, ObjectName, ObjectKind, ObjectId, Outcome, Requests, Succeeded, Failed, FailureCodes, FailureMeaning, Asked, FailedRequests, Changed, Caller, FirstRequest, LastRequest
 | order by AgentName asc, Failed desc, Requests desc

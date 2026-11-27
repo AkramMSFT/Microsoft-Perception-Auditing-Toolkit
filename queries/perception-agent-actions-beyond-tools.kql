@@ -6,7 +6,7 @@ let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| where isempty(AgentName) or AgentName in (perceptionAgentNames)
+| where AgentName in (perceptionAgentNames)
 | project AccountObjectId, AgentName;
 CloudAppEvents
 | where Timestamp > ago(window) and ActionType !in ("SentinelAIToolRunStarted", "SentinelAIToolRunCompleted")
@@ -15,5 +15,5 @@ CloudAppEvents
 | extend d = RawEventData
 | summarize Events = count(), FirstSeen = min(Timestamp), LastSeen = max(Timestamp), Objects = make_set(ObjectName, 10),
             SampleDetail = take_any(substring(tostring(bag_remove_keys(d, commonKeys)), 0, 400))
-    by AgentName = iff(isempty(AgentName), strcat("Unresolved agent user ", AccountObjectId), AgentName), Application, ActionType, Workload = tostring(d.Workload), RecordType = toint(d.RecordType)
+    by AgentName, Application, ActionType, Workload = tostring(d.Workload), RecordType = toint(d.RecordType)
 | order by AgentName asc, Events desc
