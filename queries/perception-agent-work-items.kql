@@ -1,4 +1,4 @@
-// What each Project Perception agent worked on: the incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, indicators, and emails it read or named, how each was seen, with the tools used and failures
+// What each Project Perception agent worked on: the incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators, and emails it read or named, how each was seen, with the tools used and failures
 // Sources: Microsoft Graph requests (GraphAPIAuditEvents), Defender data tool inputs (SentinelAIToolRunCompleted), alert ids named in the agent's hunting queries (matched to AlertInfo), and email previews (AdminMailAccess). The agent's own tools carry no arguments, so work done only through them, such as the Web App agents' targets, is not listed here
 let window = 7d;
 let agentName = "";
@@ -21,14 +21,14 @@ let graphItems = GraphAPIAuditEvents
 | extend Path = replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/")
 | extend Kind = extract(@"/security/(incidents|alerts_v2|threatIntelligence/articles|threatIntelligence/intelProfiles|threatIntelligence/hosts|threatIntelligence/vulnerabilities)/([^/]+)", 1, Path),
          Item = url_decode(extract(@"/security/(incidents|alerts_v2|threatIntelligence/articles|threatIntelligence/intelProfiles|threatIntelligence/hosts|threatIntelligence/vulnerabilities)/([^/]+)", 2, Path))
-// Users and devices an agent user looked up, such as the users in an alert being triaged; the agent identity's directory reads are in perception-agent-objects-touched
-| extend Kind = iff(isempty(Kind) and isnotempty(AccountObjectId), extract(@"^/(?:v1\.0|beta)/(users|devices)/([^/]+)", 1, Path), Kind),
-         Item = iff(isempty(Item) and isnotempty(AccountObjectId), url_decode(extract(@"^/(?:v1\.0|beta)/(users|devices)/([^/]+)", 2, Path)), Item)
+// Directory objects an agent looked up: the users in an alert being triaged, or the users, groups, service principals, applications, and roles the Recon Agent inspects as its agent identity
+| extend Kind = iff(isempty(Kind), extract(@"^/(?:v1\.0|beta)/(users|devices|groups|servicePrincipals|applications|directoryRoles|directoryRoleTemplates|administrativeUnits|roleManagement/directory/roleDefinitions)/([^/]+)", 1, Path), Kind),
+         Item = iff(isempty(Item), url_decode(extract(@"^/(?:v1\.0|beta)/(users|devices|groups|servicePrincipals|applications|directoryRoles|directoryRoleTemplates|administrativeUnits|roleManagement/directory/roleDefinitions)/([^/]+)", 2, Path)), Item)
 | where isnotempty(Item)
 | lookup kind=leftouter agentUsers on AccountObjectId
 | lookup kind=leftouter agentApps on ApplicationId
 | extend AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
-| project Timestamp, AgentName, ItemType = case(Kind == "incidents", "Incident", Kind == "alerts_v2", "Alert", Kind endswith "articles", "Threat intelligence article", Kind endswith "intelProfiles", "Threat intelligence profile", Kind endswith "hosts", "Host", Kind == "users", "User", Kind == "devices", "Device", "Vulnerability"),
+| project Timestamp, AgentName, ItemType = case(Kind == "incidents", "Incident", Kind == "alerts_v2", "Alert", Kind endswith "articles", "Threat intelligence article", Kind endswith "intelProfiles", "Threat intelligence profile", Kind endswith "hosts", "Host", Kind == "users", "User", Kind == "devices", "Device", Kind == "groups", "Group", Kind == "servicePrincipals", "Service principal", Kind == "applications", "Application", Kind in ("directoryRoles", "directoryRoleTemplates"), "Directory role", Kind endswith "roleDefinitions", "Role definition", Kind == "administrativeUnits", "Administrative unit", "Vulnerability"),
     Item, HowSeen = "Read through Microsoft Graph", Tool = strcat(RequestMethod, " ", replace_regex(Path, @"/[^/]+$", "/{id}")), Failed = toint(ResponseStatusCode) >= 400, Detail = "";
 let toolRuns = CloudAppEvents
 | where Timestamp > ago(window) and ActionType == "SentinelAIToolRunCompleted"

@@ -603,3 +603,27 @@ Describe 'Work items' {
         $out[0].NameSource | Should -Be 'Microsoft Graph'
     }
 }
+
+Describe 'Directory work items' {
+    It 'names directory objects in one lookup, gives the real type, and marks ids not in the directory' {
+        $rows = @(
+            [pscustomobject]@{ ItemType = 'Application'; Item = 'aaaaaaaa-0000-0000-0000-00000000000a'; ItemName = ''; Detail = ''; Failed = 0 }
+            [pscustomobject]@{ ItemType = 'User'; Item = 'aaaaaaaa-0000-0000-0000-00000000000b'; ItemName = ''; Detail = ''; Failed = 2 }
+            [pscustomobject]@{ ItemType = 'User'; Item = 'aaronb'; ItemName = ''; Detail = ''; Failed = 0 }
+        )
+        Mock Get-DirectoryObjectName { @{ 'aaaaaaaa-0000-0000-0000-00000000000a' = [pscustomobject]@{ Name = 'Contoso blueprint'; Type = 'agentIdentityBlueprint' } } }
+        Mock Invoke-GraphBatch { @{} }
+        $out = Add-WorkItemName -Rows $rows
+        $out[0].ItemName | Should -Be 'Contoso blueprint'
+        $out[0].Detail | Should -Be 'agentIdentityBlueprint'
+        $out[1].ItemName | Should -Be '(not in the directory)'
+        $out[2].ItemName | Should -Be ''
+        Should -Invoke Get-DirectoryObjectName -Times 1 -ParameterFilter { @($Ids).Count -eq 2 }
+    }
+    It 'keeps the rows when the directory cannot be read' {
+        Mock Get-DirectoryObjectName { throw 'Forbidden' }
+        Mock Invoke-GraphBatch { @{} }
+        $out = Add-WorkItemName -Rows @([pscustomobject]@{ ItemType = 'Group'; Item = 'aaaaaaaa-0000-0000-0000-00000000000c'; ItemName = ''; Detail = ''; Failed = 1 })
+        $out[0].ItemName | Should -Be ''
+    }
+}

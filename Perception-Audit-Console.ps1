@@ -1469,7 +1469,14 @@ function Invoke-GraphBatch {
 # Names for the work items an agent handled that hunting could not name: alerts older than AlertInfo keeps, incidents,
 # threat intelligence articles and users, read from Microsoft Graph with the signed-in user's permissions.
 function Add-WorkItemName {
-    param([object[]]$Rows, [string[]]$Types = @('Incident', 'Threat intelligence article', 'User'))
+    param([object[]]$Rows, [string[]]$Types = @('Incident', 'Threat intelligence article', 'User', 'Group', 'Service principal', 'Application', 'Directory role', 'Role definition', 'Administrative unit'))
+    $directoryTypes = @('User', 'Group', 'Service principal', 'Application', 'Directory role', 'Role definition', 'Administrative unit', 'Device')
+    $directoryIds = @($Rows | Where-Object { $null -ne $_ -and -not "$($_.ItemName)" -and $Types -contains "$($_.ItemType)" -and $directoryTypes -contains "$($_.ItemType)" -and "$($_.Item)" -match '^[0-9a-fA-F-]{36}$' } | ForEach-Object { "$($_.Item)" })
+    $directory = @{}; $directoryRead = $false
+    if ($directoryIds.Count) {
+        try { $directory = Get-DirectoryObjectName -Ids $directoryIds; $directoryRead = $true }
+        catch { Write-Verbose "Directory names not available: $($_.Exception.Message)" }
+    }
     $requests = @{}
     foreach ($row in @($Rows | Where-Object { $null -ne $_ -and -not "$($_.ItemName)" -and $Types -contains "$($_.ItemType)" })) {
         $id = [uri]::EscapeDataString("$($row.Item)")
@@ -1477,7 +1484,6 @@ function Add-WorkItemName {
             'Alert' { "/security/alerts_v2/${id}?`$select=title,severity,serviceSource" }
             'Incident' { "/security/incidents/${id}?`$select=displayName,severity,status" }
             'Threat intelligence article' { "/security/threatIntelligence/articles/${id}?`$select=title" }
-            'User' { if ("$($row.Item)" -match '^[0-9a-fA-F-]{36}$') { "/users/${id}?`$select=displayName,userPrincipalName" } }
             default { $null }
         }
         if ($url) { $requests["$($row.ItemType)|$($row.Item)"] = $url }
@@ -1486,7 +1492,15 @@ function Add-WorkItemName {
     foreach ($row in @($Rows | Where-Object { $null -ne $_ })) {
         $source = if ($row.PSObject.Properties.Name -contains 'NameSource' -and "$($row.NameSource)") { $row.NameSource } elseif ("$($row.ItemName)") { 'Defender hunting' } else { '' }
         $b = $found["$($row.ItemType)|$($row.Item)"]
-        if ($b) {
+        $dir = if ($directoryTypes -contains "$($row.ItemType)" -and "$($row.Item)") { $directory["$($row.Item)".ToLowerInvariant()] }
+        if ($dir -and -not "$($row.ItemName)") {
+            $row.ItemName = $dir.Name
+            if (-not "$($row.Detail)") { $row.Detail = $dir.Type }
+            $source = 'Microsoft Graph'
+        }
+        elseif ($dir) { if (-not "$($row.Detail)") { $row.Detail = $dir.Type } }
+        elseif ($directoryRead -and -not "$($row.ItemName)" -and $directoryIds -contains "$($row.Item)" -and [int]"0$($row.Failed)" -gt 0) { $row.ItemName = '(not in the directory)' }
+        elseif ($b) {
             $row.ItemName = "$(@($b.title, $b.displayName) | Where-Object { $_ } | Select-Object -First 1)"
             if (-not "$($row.Detail)") {
                 $row.Detail = switch ("$($row.ItemType)") {
@@ -1743,7 +1757,7 @@ function Get-QueryViews {
     $views = @(
         [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call, with the Microsoft Graph requests the agent identity made while the tool ran: the object a failed lookup was about and the status Graph returned. The tool records hold only a generic error, so the object is matched by time; when tools run in parallel a request can belong to another call.' }
-        [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; Command = 'Invoke-ObjectsTouchedQuery'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph: its name and real type (ObjectKind), what was asked of it, and whether it worked. Names come from the Defender exposure graph, then from Microsoft Graph when you can read the directory (NameSource). FailureMeaning explains failures, such as an agent identity blueprint looked up as a service principal; "(not in the directory)" means the id does not exist. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Defender data tools per agent'; Query = 'perception-agent-tool-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Calls to Defender data tools made as the agent user, with failures, duration and APIs reached, per agent and tool.' }
