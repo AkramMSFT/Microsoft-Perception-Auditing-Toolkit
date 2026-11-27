@@ -19,7 +19,7 @@ CloudAppEvents
 | where isempty(sessionId) or SessionId == sessionId
 | extend AgentKey = tostring(d.AgentId), ToolType = tostring(d.ToolType), ToolName = tostring(d.ToolName), ServerAddress = tostring(d.ServerAddress), ErrorText = tostring(d.ErrorMessage), ErrorCode = tostring(d.ErrorCode)
 | lookup kind=leftouter registry on AgentKey
-| extend Agent = coalesce(RegisteredName, replace_string(tostring(d.AgentName), "Global.Microsoft.Defender.", ""))
+| extend Agent = coalesce(RegisteredName, replace_regex(replace_string(tostring(d.AgentName), "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where isempty(agentName) or Agent == agentName
 | extend Kind = case(ToolType == "MCP Server", "MCP tool", ToolName == "skill", "Skill", "Function"),
          McpServer = iff(ToolType == "MCP Server", coalesce(ServerAddress, extract(@"^(.+)-[^-]+$", 1, ToolName)), "")

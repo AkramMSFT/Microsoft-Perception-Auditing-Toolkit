@@ -420,7 +420,7 @@ Describe 'Perception MCP client' {
 Describe 'Phase 4 pages' {
     It 'backs every Activity and Changes view with a bundled query' {
         foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }
-        @(Get-QueryViews 'Activity').Count | Should -Be 10
+        @(Get-QueryViews 'Activity').Count | Should -Be 11
         @(Get-QueryViews 'Changes').Count | Should -Be 3
     }
     It 'passes the agent only to queries that take one, and caps the period' {
@@ -518,5 +518,88 @@ Describe 'Column sorting' {
         $grid.ItemsSource = $rows
         Set-GridSort -Grid $grid -Member 'Calls' -Direction 'Descending'
         (@(Get-GridRows $grid) | ForEach-Object { $_.Calls }) -join ',' | Should -Be '40,12,5'
+    }
+}
+
+Describe 'Session inputs' {
+    It 'masks sign-in details, custom headers and values that read like credentials' {
+        $inputs = @(
+            [pscustomobject]@{ kind = 'target'; value = 'https://app.contoso.example'; displayName = '' }
+            [pscustomobject]@{ kind = 'authentication'; value = '{"user":"tester","password":"P@ss"}'; displayName = 'Sign-in' }
+            [pscustomobject]@{ kind = 'customHeader'; value = 'X-Api: abc'; displayName = '' }
+            [pscustomobject]@{ kind = 'keyword'; value = 'Authorization: Bearer eyJabc'; displayName = '' }
+            [pscustomobject]@{ kind = 'defenderIncidentId'; value = '42'; displayName = '' }
+            $null
+        )
+        $text = Format-SessionInput $inputs
+        $text | Should -Be 'target=https://app.contoso.example; authentication=[masked] (Sign-in); customHeader=[masked]; keyword=[masked]; defenderIncidentId=42'
+        $text | Should -Not -Match 'P@ss|abc'
+    }
+    It 'masks inputs in a session row' {
+        $row = ConvertTo-SessionRow -SessionRecord ([pscustomobject]@{ id = 's1' }) -Runs @() -Inputs @([pscustomobject]@{ kind = 'authentication'; value = 'secret' }) -OutputCount 0
+        $row.Inputs | Should -Be 'authentication=[masked]'
+    }
+}
+
+Describe 'Object names' {
+    It 'fills names and real types from Graph and explains a lookup of the wrong type' {
+        $rows = @(
+            [pscustomobject]@{ ObjectType = 'servicePrincipals'; ObjectId = 'AAAAAAAA-0000-0000-0000-000000000001'; ObjectName = ''; ObjectKind = ''; Failed = 2; Succeeded = 0; FailureCodes = '[404]'; FailureMeaning = 'Not found: the object no longer exists or the id is wrong' }
+            [pscustomobject]@{ ObjectType = 'groups'; ObjectId = 'aaaaaaaa-0000-0000-0000-000000000002'; ObjectName = 'Executives'; ObjectKind = 'group'; Failed = 0; Succeeded = 3; FailureCodes = '[]'; FailureMeaning = '' }
+            [pscustomobject]@{ ObjectType = 'users'; ObjectId = 'aaaaaaaa-0000-0000-0000-000000000003'; ObjectName = ''; ObjectKind = ''; Failed = 1; Succeeded = 0; FailureCodes = '[404]'; FailureMeaning = 'Not found: the object no longer exists or the id is wrong' }
+            [pscustomobject]@{ ObjectType = 'directoryRoleTemplates'; ObjectId = 'aaaaaaaa-0000-0000-0000-000000000004'; ObjectName = ''; ObjectKind = ''; Failed = 0; Succeeded = 1; FailureCodes = '[]'; FailureMeaning = '' }
+        )
+        $found = @{
+            'aaaaaaaa-0000-0000-0000-000000000001' = [pscustomobject]@{ Name = 'Contoso blueprint'; Type = 'agentIdentityBlueprint' }
+            'aaaaaaaa-0000-0000-0000-000000000004' = [pscustomobject]@{ Name = 'User Administrator'; Type = 'roleDefinition' }
+        }
+        $out = Add-ObjectName -Rows $rows -Found $found
+        $out[0].ObjectName | Should -Be 'Contoso blueprint'
+        $out[0].ObjectKind | Should -Be 'agentIdentityBlueprint'
+        $out[0].NameSource | Should -Be 'Microsoft Graph'
+        $out[0].FailureMeaning | Should -Be 'Not found: the id is an agent identity blueprint, asked for as servicePrincipals'
+        $out[1].NameSource | Should -Be 'Defender exposure graph'
+        $out[2].ObjectName | Should -Be '(not in the directory)'
+        $out[3].ObjectName | Should -Be 'User Administrator'
+    }
+    It 'runs the objects view through the name lookup' {
+        (Get-QueryViews 'Activity' | Where-Object Label -eq 'Objects each agent touched').Command | Should -Be 'Invoke-ObjectsTouchedQuery'
+    }
+}
+
+Describe 'Work items' {
+    It 'sends throttled reads in a batch again and keeps the ones that worked' {
+        $script:calls = 0
+        Mock Wait-Responsive {}
+        Mock Invoke-Graph {
+            $script:calls++
+            $reqs = @($Body.requests)
+            [pscustomobject]@{ responses = @($reqs | ForEach-Object {
+                $status = if ($script:calls -eq 1 -and $_.id -eq '2') { 429 } elseif ($_.url -like '*missing*') { 404 } else { 200 }
+                [pscustomobject]@{ id = $_.id; status = $status; body = [pscustomobject]@{ title = "T $($_.url)" }; headers = [pscustomobject]@{ 'Retry-After' = '1' } } }) }
+        }
+        $out = Invoke-GraphBatch @{ a = '/a'; b = '/b'; c = '/missing' }
+        $out.Keys.Count | Should -Be 2
+        $script:calls | Should -Be 2
+    }
+    It 'names incidents and users from Graph, leaves alerts for the background step, and says where each name came from' {
+        $rows = @(
+            [pscustomobject]@{ ItemType = 'Incident'; Item = '42'; ItemName = ''; Detail = '' }
+            [pscustomobject]@{ ItemType = 'Alert'; Item = 'da1'; ItemName = ''; Detail = '' }
+            [pscustomobject]@{ ItemType = 'Alert'; Item = 'da2'; ItemName = 'Known alert'; Detail = 'High severity, MDE' }
+            [pscustomobject]@{ ItemType = 'IP address'; Item = '10.0.0.1'; ItemName = ''; Detail = '' }
+        )
+        Mock Invoke-GraphBatch { @{ 'Incident|42' = [pscustomobject]@{ displayName = 'Ransomware on host'; severity = 'high'; status = 'active' } } }
+        $out = Add-WorkItemName -Rows $rows
+        $out[0].ItemName | Should -Be 'Ransomware on host'
+        $out[0].Detail | Should -Be 'high severity, active'
+        $out[0].NameSource | Should -Be 'Microsoft Graph'
+        $out[1].ItemName | Should -Be ''
+        $out[2].NameSource | Should -Be 'Defender hunting'
+        Should -Invoke Invoke-GraphBatch -Times 1 -ParameterFilter { $Requests.Keys -notcontains 'Alert|da1' }
+        Mock Invoke-GraphBatch { @{ 'Alert|da1' = [pscustomobject]@{ title = 'Suspicious sign-in'; severity = 'medium'; serviceSource = 'microsoftDefenderForIdentity' } } }
+        $out = Add-AlertName -Rows $out
+        $out[1].ItemName | Should -Be 'Suspicious sign-in'
+        $out[0].NameSource | Should -Be 'Microsoft Graph'
     }
 }

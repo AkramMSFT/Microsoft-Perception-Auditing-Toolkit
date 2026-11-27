@@ -18,7 +18,7 @@ let sessions = CloudAppEvents
 | where Timestamp > ago(window) and ActionType == "InvokeAgent"
 | extend d = RawEventData
 | where tostring(d.TargetAgentName) startswith "Global.Microsoft.Defender." and tostring(d.UserId) has "@"
-| project Invoked = Timestamp, Upn = tolower(tostring(d.UserId)), SessionId = tostring(d.SessionIdentity), Agent = replace_string(tostring(d.TargetAgentName), "Global.Microsoft.Defender.", "");
+| project Invoked = Timestamp, Upn = tolower(tostring(d.UserId)), SessionId = tostring(d.SessionIdentity), Agent = replace_regex(replace_string(tostring(d.TargetAgentName), "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2");
 let followed = signIns
 | where ErrorCode == 0
 | join kind=inner sessions on Upn

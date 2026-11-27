@@ -18,7 +18,7 @@ CloudAppEvents
 | extend AgentKey = iff(ActionType == "InvokeAgent", tostring(d.TargetAgentId), tostring(d.AgentId)), SessionId = tostring(d.SessionIdentity),
          ErrorText = coalesce(tostring(d.ErrorMessage), tostring(d.CopilotEventData.ErrorMessage))
 | lookup kind=leftouter registry on AgentKey
-| extend Agent = coalesce(RegisteredName, replace_string(InternalName, "Global.Microsoft.Defender.", ""))
+| extend Agent = coalesce(RegisteredName, replace_regex(replace_string(InternalName, "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where isempty(agentName) or Agent == agentName
 | summarize Sessions = dcount(SessionId), Invocations = countif(ActionType == "InvokeAgent"), UserInvocations = countif(ActionType == "InvokeAgent" and tostring(d.UserId) has "@"),
             ModelCalls = countif(ActionType == "InferenceCall"), FailedModelCalls = countif(ActionType == "InferenceCall" and isnotempty(ErrorText)),

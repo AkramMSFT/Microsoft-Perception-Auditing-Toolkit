@@ -148,7 +148,7 @@ $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
 $script:CollectQueries = @(
     'perception-agent-inventory', 'perception-agent-tool-spans', 'perception-agent-tool-failures', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
     'perception-agent-actions-beyond-tools', 'perception-agent-signins', 'perception-agent-setup-and-role-changes',
-    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
+    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
     'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption'
 )
 # Perception is billed by agent outcome. Each outcome-producing agent and the outcome one completed run of it counts as.
@@ -658,6 +658,19 @@ function Invoke-HuntingSource {
     }
 }
 
+# Session inputs as text. The Web App Pen Test Agent takes sign-in details and custom request headers as inputs, so those kinds,
+# and any value that reads like a credential, are masked: an evidence pack must not carry the application's secrets.
+$script:MaskedInputKinds = @('authentication', 'customHeader')
+$script:CredentialPattern = '(?i)(password|passwd|pwd|secret|token|api[-_ ]?key|authorization|bearer|cookie|session[-_ ]?id)\s*["'']?\s*[:=]|\bbearer\s+\S'
+
+function Format-SessionInput {
+    param([object[]]$Inputs)
+    @($Inputs | Where-Object { $null -ne $_ } | ForEach-Object {
+        $value = if ($script:MaskedInputKinds -contains "$($_.kind)" -or "$($_.value)" -match $script:CredentialPattern) { '[masked]' } else { "$($_.value)" }
+        if ($_.displayName) { "$($_.kind)=$value ($($_.displayName))" } else { "$($_.kind)=$value" }
+    }) -join '; '
+}
+
 function ConvertTo-SessionRow {
     param([object]$SessionRecord, [object[]]$Runs, [object[]]$Inputs, [int]$OutputCount)
     $by = $SessionRecord.initiatedBy
@@ -675,7 +688,7 @@ function ConvertTo-SessionRow {
         InitiatedByAgentId   = $by.agent.id
         InitiatedByAgent     = $by.agent.displayName
         Agents               = (@($Runs | ForEach-Object { $_.agent.displayName } | Select-Object -Unique) -join '; ')
-        Inputs               = (@($Inputs | ForEach-Object { if ($_.displayName) { "$($_.kind)=$($_.value) ($($_.displayName))" } else { "$($_.kind)=$($_.value)" } }) -join '; ')
+        Inputs               = Format-SessionInput $Inputs
         Outputs              = $OutputCount
         Tags                 = (@($SessionRecord.tags) -join '; ')
     }
@@ -1355,6 +1368,157 @@ function Invoke-NamedQuery {
     @(Invoke-HuntingQuery -Text $text | ForEach-Object { ConvertTo-FlatRow $_ })
 }
 
+# Names and real types for the objects an agent touched. Hunting names most groups and service principals from the exposure
+# graph, but few users and no applications or roles, so the rest are read from Microsoft Graph with the signed-in user's
+# directory permissions. Graph also returns each object's real type, which explains a failed request for an id of another type,
+# such as an agent identity blueprint asked for as a service principal. Without directory read permission the rows stay as
+# hunting returned them.
+$script:GraphTypeFamily = @{
+    user = 'users'; agentUser = 'users'; group = 'groups'; servicePrincipal = 'servicePrincipals'; agentIdentity = 'servicePrincipals'
+    agentIdentityBlueprintPrincipal = 'servicePrincipals'; application = 'applications'; agentIdentityBlueprint = 'applications'
+    directoryRole = 'directoryRoles'; device = 'devices'; administrativeUnit = 'administrativeUnits'
+}
+
+function Get-DirectoryObjectName {
+    param([string[]]$Ids)
+    $found = @{}
+    $ids = @($Ids | Where-Object { $_ -match '^[0-9a-fA-F-]{36}$' } | ForEach-Object { $_.ToLowerInvariant() } | Select-Object -Unique)
+    for ($i = 0; $i -lt $ids.Count; $i += 1000) {
+        $batch = @($ids[$i..([Math]::Min($i + 999, $ids.Count - 1))])
+        $page = Invoke-Graph -Method POST -Uri "$script:GraphV1/directoryObjects/getByIds" -Body @{ ids = $batch }
+        foreach ($o in @($page.value)) {
+            if ($null -eq $o) { continue }
+            $type = "$($o.'@odata.type')" -replace '^#microsoft\.graph\.', ''
+            $found["$($o.id)".ToLowerInvariant()] = [pscustomobject]@{ Name = "$($o.displayName)"; Type = $type }
+        }
+    }
+    $roles = @(Get-GraphAll "$script:GraphV1/roleManagement/directory/roleDefinitions?`$select=id,displayName,templateId")
+    foreach ($r in $roles) {
+        foreach ($id in @("$($r.id)", "$($r.templateId)") | Where-Object { $_ }) {
+            $k = $id.ToLowerInvariant()
+            if (-not $found.ContainsKey($k)) { $found[$k] = [pscustomobject]@{ Name = "$($r.displayName)"; Type = 'roleDefinition' } }
+        }
+    }
+    $found
+}
+
+function Add-ObjectName {
+    param([object[]]$Rows, [hashtable]$Found)
+    foreach ($row in @($Rows | Where-Object { $null -ne $_ })) {
+        $hit = $Found["$($row.ObjectId)".ToLowerInvariant()]
+        $source = if ("$($row.ObjectName)") { 'Defender exposure graph' } else { '' }
+        if ($hit) {
+            if (-not "$($row.ObjectName)") { $row.ObjectName = $hit.Name; $source = 'Microsoft Graph' }
+            $row.ObjectKind = $hit.Type
+            $family = $script:GraphTypeFamily[$hit.Type]
+            if ([int]"0$($row.Failed)" -gt 0 -and "$($row.FailureCodes)" -match '404' -and $family -and $row.ObjectType -notlike "*$family*" -and $row.ObjectType -notmatch '^directory(Role|Object)') {
+                $words = ($hit.Type -creplace '([a-z])([A-Z])', '$1 $2').ToLowerInvariant()
+                $article = if ($words -match '^[aeiou]') { 'an' } else { 'a' }
+                $row.FailureMeaning = "Not found: the id is $article $words, asked for as $($row.ObjectType)"
+            }
+        }
+        elseif (-not "$($row.ObjectName)" -and [int]"0$($row.Failed)" -gt 0 -and [int]"0$($row.Succeeded)" -eq 0) {
+            $row.ObjectName = '(not in the directory)'
+        }
+        $row | Add-Member -NotePropertyName NameSource -NotePropertyValue $source -Force
+    }
+    @($Rows)
+}
+
+function Invoke-ObjectsTouchedQuery {
+    param([string]$Name, [hashtable]$Parameters = @{})
+    $rows = @(Invoke-NamedQuery -Name $Name -Parameters $Parameters)
+    if (-not $rows -or $rows[0].PSObject.Properties.Name -notcontains 'ObjectId') { return $rows }
+    try { $found = Get-DirectoryObjectName -Ids @($rows | ForEach-Object { "$($_.ObjectId)" }) }
+    catch { Write-Verbose "Object names from Graph not available: $($_.Exception.Message)"; return $rows }
+    Add-ObjectName -Rows $rows -Found $found
+}
+
+# Several Graph reads in one request, 20 at a time. Returns each response body by the key it was asked under; reads that fail
+# are left out.
+function Invoke-GraphBatch {
+    param([hashtable]$Requests)
+    # A read throttled inside a batch comes back as 429 while the batch itself succeeds, so those reads are sent again after the
+    # wait Graph asks for.
+    $out = @{}
+    $pending = [Collections.Generic.List[string]]::new([string[]]@($Requests.Keys))
+    for ($round = 1; $pending.Count -and $round -le 5; $round++) {
+        $retry = [Collections.Generic.List[string]]::new()
+        $wait = 0
+        for ($i = 0; $i -lt $pending.Count; $i += 20) {
+            $chunk = @($pending[$i..([Math]::Min($i + 19, $pending.Count - 1))])
+            $n = 0; $byId = @{}
+            $body = @{ requests = @($chunk | ForEach-Object { $n++; $byId["$n"] = $_; @{ id = "$n"; method = 'GET'; url = $Requests[$_] } }) }
+            $resp = Invoke-Graph -Method POST -Uri "$script:GraphV1/`$batch" -Body $body
+            foreach ($r in @($resp.responses)) {
+                if (-not $r) { continue }
+                $key = $byId["$($r.id)"]
+                if ([int]$r.status -eq 200) { $out[$key] = $r.body }
+                elseif ([int]$r.status -in 429, 503, 504) {
+                    $retry.Add($key)
+                    $after = 0; if ($r.headers -and [int]::TryParse("$($r.headers.'Retry-After')", [ref]$after)) { $wait = [Math]::Max($wait, $after) }
+                }
+            }
+        }
+        $pending = $retry
+        if ($pending.Count) { Wait-Responsive ([Math]::Max($wait, 5 * $round)) }
+    }
+    $out
+}
+
+# Names for the work items an agent handled that hunting could not name: alerts older than AlertInfo keeps, incidents,
+# threat intelligence articles and users, read from Microsoft Graph with the signed-in user's permissions.
+function Add-WorkItemName {
+    param([object[]]$Rows, [string[]]$Types = @('Incident', 'Threat intelligence article', 'User'))
+    $requests = @{}
+    foreach ($row in @($Rows | Where-Object { $null -ne $_ -and -not "$($_.ItemName)" -and $Types -contains "$($_.ItemType)" })) {
+        $id = [uri]::EscapeDataString("$($row.Item)")
+        $url = switch ("$($row.ItemType)") {
+            'Alert' { "/security/alerts_v2/${id}?`$select=title,severity,serviceSource" }
+            'Incident' { "/security/incidents/${id}?`$select=displayName,severity,status" }
+            'Threat intelligence article' { "/security/threatIntelligence/articles/${id}?`$select=title" }
+            'User' { if ("$($row.Item)" -match '^[0-9a-fA-F-]{36}$') { "/users/${id}?`$select=displayName,userPrincipalName" } }
+            default { $null }
+        }
+        if ($url) { $requests["$($row.ItemType)|$($row.Item)"] = $url }
+    }
+    $found = if ($requests.Count) { Invoke-GraphBatch $requests } else { @{} }
+    foreach ($row in @($Rows | Where-Object { $null -ne $_ })) {
+        $source = if ($row.PSObject.Properties.Name -contains 'NameSource' -and "$($row.NameSource)") { $row.NameSource } elseif ("$($row.ItemName)") { 'Defender hunting' } else { '' }
+        $b = $found["$($row.ItemType)|$($row.Item)"]
+        if ($b) {
+            $row.ItemName = "$(@($b.title, $b.displayName) | Where-Object { $_ } | Select-Object -First 1)"
+            if (-not "$($row.Detail)") {
+                $row.Detail = switch ("$($row.ItemType)") {
+                    'Alert' { "$($b.severity) severity, $($b.serviceSource)" }
+                    'Incident' { "$($b.severity) severity, $($b.status)" }
+                    'User' { "$($b.userPrincipalName)" }
+                    default { '' }
+                }
+            }
+            $source = 'Microsoft Graph'
+        }
+        $row | Add-Member -NotePropertyName NameSource -NotePropertyValue $source -Force
+    }
+    @($Rows)
+}
+
+function Invoke-WorkItemsQuery {
+    param([string]$Name, [hashtable]$Parameters = @{})
+    $rows = @(Invoke-NamedQuery -Name $Name -Parameters $Parameters)
+    if (-not $rows -or $rows[0].PSObject.Properties.Name -notcontains 'ItemType') { return $rows }
+    try { Add-WorkItemName -Rows $rows }
+    catch { Write-Verbose "Work item names from Graph not available: $($_.Exception.Message)"; $rows }
+}
+
+# Alert names from Graph, run after the view shows: Graph throttles single-alert reads hard, so several hundred alerts take
+# minutes, and the rows should not wait for them.
+function Add-AlertName {
+    param([object[]]$Rows)
+    try { Add-WorkItemName -Rows $Rows -Types 'Alert' }
+    catch { Write-Verbose "Alert names from Graph not available: $($_.Exception.Message)"; @($Rows) }
+}
+
 # A JSON list from a query cell, as plain text.
 function ConvertTo-ListText {
     param([object]$Value)
@@ -1579,7 +1743,8 @@ function Get-QueryViews {
     $views = @(
         [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call, with the Microsoft Graph requests the agent identity made while the tool ran: the object a failed lookup was about and the status Graph returned. The tool records hold only a generic error, so the object is matched by time; when tools run in parallel a request can belong to another call.' }
-        [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph, with its name where known, what was asked of it, and whether it worked. FailureMeaning explains failures, such as a user id looked up as a service principal. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; Command = 'Invoke-ObjectsTouchedQuery'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph: its name and real type (ObjectKind), what was asked of it, and whether it worked. Names come from the Defender exposure graph, then from Microsoft Graph when you can read the directory (NameSource). FailureMeaning explains failures, such as an agent identity blueprint looked up as a service principal; "(not in the directory)" means the id does not exist. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Defender data tools per agent'; Query = 'perception-agent-tool-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Calls to Defender data tools made as the agent user, with failures, duration and APIs reached, per agent and tool.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Actions beyond tools'; Query = 'perception-agent-actions-beyond-tools'; AgentParameter = $false; MaxDays = 30; Note = 'Mailbox access, incident tags, audit searches and other audited actions by agent users.' }
@@ -2178,12 +2343,21 @@ function Show-QueryView {
     $script:Ui["${Page}Grid"].ItemsSource = $null
     $script:Ui["${Page}Count"].Text = 'Loading...'
     $label = if ($agent) { "$($view.Label) for $agent" } else { $view.Label }
-    Start-ConsoleWork -Label $label -Command 'Invoke-NamedQuery' -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query } -OnDone {
+    $command = if ($view.PSObject.Properties.Name -contains 'Command' -and $view.Command) { $view.Command } else { 'Invoke-NamedQuery' }
+    Start-ConsoleWork -Label $label -Command $command -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query } -OnDone {
         param($out, $err, $ctx)
         # Assigned in each branch: an if-expression would turn an empty result into $null, which means still loading.
         if ($err) { $script:ViewCache[$ctx.Key] = @([pscustomobject]@{ Error = (Get-HuntingFailureText -Name $ctx.Query -Message $err) }) }
         else { $script:ViewCache[$ctx.Key] = @($out) }
         Show-QueryViewRows $ctx.Page
+        $unnamed = @($out | Where-Object { $null -ne $_ -and $_.PSObject.Properties.Name -contains 'ItemType' -and $_.ItemType -eq 'Alert' -and -not "$($_.ItemName)" })
+        if (-not $err -and $ctx.Query -eq 'perception-agent-work-items' -and $unnamed.Count) {
+            Set-ConsoleStatus ("Naming {0:N0} alerts from Microsoft Graph in the background; the grid fills in when done." -f $unnamed.Count)
+            Start-ConsoleWork -Label "alert names ($($unnamed.Count))" -Command 'Add-AlertName' -Arguments @{ Rows = @($out) } -Context $ctx -OnDone {
+                param($named, $nameErr, $c)
+                if (-not $nameErr -and $named) { $script:ViewCache[$c.Key] = @($named); Show-QueryViewRows $c.Page; Set-ConsoleStatus 'Alert names filled in.' }
+            }
+        }
     }
 }
 

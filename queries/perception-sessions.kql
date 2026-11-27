@@ -24,7 +24,7 @@ CloudAppEvents
          Model = tostring(d.CopilotEventData.ModelTransparencyDetails[0].ModelName),
          ErrorText = coalesce(tostring(d.ErrorMessage), tostring(d.CopilotEventData.ErrorMessage))
 | lookup kind=leftouter registry on AgentKey
-| extend Agent = coalesce(RegisteredName, replace_string(InternalName, "Global.Microsoft.Defender.", ""))
+| extend Agent = coalesce(RegisteredName, replace_regex(replace_string(InternalName, "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where isempty(agentName) or Agent == agentName
 | summarize Started = min(Timestamp), LastActivity = max(Timestamp), StartedBy = make_set_if(StartedBy, isnotempty(StartedBy), 5),
             Agents = make_set(Agent, 12), Invocations = countif(ActionType == "InvokeAgent"), UnattributedInvocations = countif(ActionType == "InvokeAgent" and isempty(StartedBy)),

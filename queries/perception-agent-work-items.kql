@@ -1,0 +1,77 @@
+// What each Project Perception agent worked on: the incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, indicators, and emails it read or named, how each was seen, with the tools used and failures
+// Sources: Microsoft Graph requests (GraphAPIAuditEvents), Defender data tool inputs (SentinelAIToolRunCompleted), alert ids named in the agent's hunting queries (matched to AlertInfo), and email previews (AdminMailAccess). The agent's own tools carry no arguments, so work done only through them, such as the Web App agents' targets, is not listed here
+let window = 7d;
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId = tostring(AccountObjectId)
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
+| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| where isempty(agentName) or AgentName == agentName
+| project AccountObjectId, AgentName;
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d) and isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by ApplicationId = tostring(EntraAgentID)
+| where Name in (perceptionAgentNames) and (isempty(agentName) or Name == agentName)
+| project ApplicationId, AppAgentName = Name;
+let graphItems = GraphAPIAuditEvents
+| where Timestamp > ago(window)
+| where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentApps | project ApplicationId)))
+| extend Path = replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/")
+| extend Kind = extract(@"/security/(incidents|alerts_v2|threatIntelligence/articles|threatIntelligence/intelProfiles|threatIntelligence/hosts|threatIntelligence/vulnerabilities)/([^/]+)", 1, Path),
+         Item = url_decode(extract(@"/security/(incidents|alerts_v2|threatIntelligence/articles|threatIntelligence/intelProfiles|threatIntelligence/hosts|threatIntelligence/vulnerabilities)/([^/]+)", 2, Path))
+// Users and devices an agent user looked up, such as the users in an alert being triaged; the agent identity's directory reads are in perception-agent-objects-touched
+| extend Kind = iff(isempty(Kind) and isnotempty(AccountObjectId), extract(@"^/(?:v1\.0|beta)/(users|devices)/([^/]+)", 1, Path), Kind),
+         Item = iff(isempty(Item) and isnotempty(AccountObjectId), url_decode(extract(@"^/(?:v1\.0|beta)/(users|devices)/([^/]+)", 2, Path)), Item)
+| where isnotempty(Item)
+| lookup kind=leftouter agentUsers on AccountObjectId
+| lookup kind=leftouter agentApps on ApplicationId
+| extend AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
+| project Timestamp, AgentName, ItemType = case(Kind == "incidents", "Incident", Kind == "alerts_v2", "Alert", Kind endswith "articles", "Threat intelligence article", Kind endswith "intelProfiles", "Threat intelligence profile", Kind endswith "hosts", "Host", Kind == "users", "User", Kind == "devices", "Device", "Vulnerability"),
+    Item, HowSeen = "Read through Microsoft Graph", Tool = strcat(RequestMethod, " ", replace_regex(Path, @"/[^/]+$", "/{id}")), Failed = toint(ResponseStatusCode) >= 400, Detail = "";
+let toolRuns = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "SentinelAIToolRunCompleted"
+| where AccountObjectId in ((agentUsers | project AccountObjectId))
+| lookup kind=inner agentUsers on AccountObjectId
+| extend d = RawEventData
+| extend Tool = tostring(d.ToolName), Inputs = parse_json(tostring(d.InputParameters)), Failed = isnotempty(tostring(d.FailureReason));
+let toolItems = toolRuns
+| extend Pairs = pack_array(
+    pack("t", "Alert", "v", tostring(Inputs.alertId)),
+    pack("t", "Incident", "v", tostring(Inputs.incidentId)),
+    pack("t", "IP address", "v", tostring(Inputs.ipAddress)),
+    pack("t", "File", "v", tostring(Inputs.fileHash)),
+    pack("t", "Device", "v", tostring(Inputs.machineId)),
+    pack("t", "User", "v", tostring(Inputs.userName)),
+    pack("t", "Indicator", "v", tostring(Inputs.indicatorValue)),
+    pack("t", case(Tool has "articles", "Threat intelligence article search", Tool has "intel_profiles", "Threat intelligence profile search", Tool has_any ("reputation", "whois"), "Domain or URL", ""), "v", tostring(Inputs.query)))
+| mv-expand Pair = Pairs
+| extend ItemType = tostring(Pair.t), Item = tostring(Pair.v)
+| where isnotempty(ItemType) and isnotempty(Item)
+| project Timestamp, AgentName, ItemType, Item, HowSeen = "Tool input", Tool, Failed, Detail = iff(ItemType has "search", tostring(Inputs.types), "");
+let alertsInQueries = toolRuns
+| where Tool has "AdvancedHuntingQuery"
+| extend Kql = tostring(Inputs.kqlQuery)
+| mv-expand Token = extract_all(@"([A-Za-z]{2}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?:_[0-9-]+)?|da[0-9]{15,}_-?[0-9]+|ed[0-9a-f]{20,}_[0-9-]+|ar[0-9]+)", Kql) to typeof(string)
+| where isnotempty(Token)
+| join kind=inner (AlertInfo | where Timestamp > ago(30d) | distinct AlertId) on $left.Token == $right.AlertId
+| project Timestamp, AgentName, ItemType = "Alert", Item = Token, HowSeen = "Named in a hunting query", Tool, Failed, Detail = "";
+let emails = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "AdminMailAccess"
+| where AccountObjectId in ((agentUsers | project AccountObjectId))
+| lookup kind=inner agentUsers on AccountObjectId
+| mv-expand p = RawEventData.ExtendedProperties
+| summarize Props = make_bag(bag_pack(tostring(p.Name), tostring(p.Value))) by Timestamp, AgentName, ReportId
+| project Timestamp, AgentName, ItemType = "Email", Item = url_decode(tostring(Props.InternetMessageId)), HowSeen = "Email preview", Tool = "AdminMailAccess", Failed = false, Detail = strcat("Mailbox ", tostring(Props.MailboxId));
+let alertNames = AlertInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, Title, Severity, ServiceSource) by AlertId;
+union graphItems, toolItems, alertsInQueries, emails
+| where isnotempty(AgentName)
+| summarize Uses = count(), Failed = countif(Failed), HowSeen = make_set(HowSeen, 4), Tools = make_set(Tool, 6), Details = make_set_if(Detail, isnotempty(Detail), 3), FirstSeen = min(Timestamp), LastSeen = max(Timestamp)
+    by AgentName, ItemType, Item
+| join kind=leftouter alertNames on $left.Item == $right.AlertId
+| extend ItemName = iff(ItemType == "Alert", Title, ""), Detail = iff(ItemType == "Alert" and isnotempty(Severity), strcat(Severity, " severity, ", ServiceSource), strcat_array(Details, "; "))
+| project AgentName, ItemType, Item, ItemName, Detail, HowSeen, Uses, Failed, Tools, FirstSeen, LastSeen
+| order by AgentName asc, ItemType asc, Uses desc

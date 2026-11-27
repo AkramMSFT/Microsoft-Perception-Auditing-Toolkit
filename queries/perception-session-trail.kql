@@ -16,7 +16,7 @@ let observed = CloudAppEvents
 | extend d = RawEventData
 | extend AgentKey = iff(ActionType == "InvokeAgent", tostring(d.TargetAgentId), tostring(d.AgentId)), InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName))
 | lookup kind=leftouter registry on AgentKey
-| extend Agent = coalesce(Agent, replace_string(InternalName, "Global.Microsoft.Defender.", ""));
+| extend Agent = coalesce(Agent, replace_regex(replace_string(InternalName, "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"));
 let startTime = toscalar(observed | summarize min(Timestamp)) - 2m;
 let endTime = toscalar(observed | summarize max(Timestamp)) + 2m;
 let sessionAgents = observed | distinct Agent, EntraAgentID;
