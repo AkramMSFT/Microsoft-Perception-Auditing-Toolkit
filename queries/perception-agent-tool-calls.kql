@@ -6,7 +6,7 @@ let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent",
 let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
-| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
 | where isempty(AgentName) or AgentName in (perceptionAgentNames)
 | where isempty(agentName) or AgentName == agentName
 | project AccountObjectId, AgentName;

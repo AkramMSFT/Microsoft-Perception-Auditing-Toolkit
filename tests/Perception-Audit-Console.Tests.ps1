@@ -416,3 +416,107 @@ Describe 'Perception MCP client' {
         }
     }
 }
+
+Describe 'Phase 4 pages' {
+    It 'backs every Activity and Changes view with a bundled query' {
+        foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }
+        @(Get-QueryViews 'Activity').Count | Should -Be 10
+        @(Get-QueryViews 'Changes').Count | Should -Be 3
+    }
+    It 'passes the agent only to queries that take one, and caps the period' {
+        $calls = @(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-tool-calls')[0]
+        $p = Get-ViewParameters -View $calls -Days 30 -Agent 'Recon Agent'
+        $p.window | Should -Be '2d'
+        $p.agentName | Should -Be 'Recon Agent'
+        (Get-QueryText 'perception-agent-tool-calls') | Should -Match '(?m)^let agentName = '
+        $signins = @(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-signins')[0]
+        (Get-ViewParameters -View $signins -Days 7 -Agent 'Recon Agent').ContainsKey('agentName') | Should -BeFalse
+    }
+    It 'filters rows by the agent column the query returns' {
+        $rows = @([pscustomobject]@{ AgentName = 'A'; n = 1 }, [pscustomobject]@{ AgentName = 'B'; n = 2 })
+        @(Select-AgentRows -Rows $rows -Agent 'B').n | Should -Be @(2)
+        @(Select-AgentRows -Rows @([pscustomobject]@{ Agent = 'A' }) -Agent 'A').Count | Should -Be 1
+        @(Select-AgentRows -Rows @([pscustomobject]@{ Other = 1 }) -Agent 'A').Count | Should -Be 1
+        @(Select-AgentRows -Rows $rows -Agent '').Count | Should -Be 2
+    }
+    It 'builds agent rows with risk indicators as text' {
+        $r = @(ConvertTo-AgentListRow @([pscustomobject]@{ AgentName = 'Recon Agent'; ActiveRiskIndicators = '["High: Compromised agent owner"]'; Events = '5'; ToolCalls = 2; AgentToolCalls = '9608' }))[0]
+        $r.AgentToolCalls | Should -Be 9608
+        $r.DataToolCalls | Should -Be 2
+        $r.RiskIndicators | Should -Be 'High: Compromised agent owner'
+        $r.Events | Should -Be 5
+    }
+    It 'lists every bundled query with its description' {
+        $catalog = @(Get-QueryCatalog)
+        $catalog.Count | Should -Be @(Get-ChildItem $script:QueryDir -Filter '*.kql').Count
+        foreach ($q in $catalog) { $q.Description | Should -Not -BeNullOrEmpty; $q.Description | Should -Not -Match '^//' }
+    }
+    It 'names the controls the Activity and Changes pages use' {
+        foreach ($page in 'Activity', 'Changes') {
+            foreach ($suffix in 'View', 'Agent', 'Search', 'Count', 'Export', 'Note', 'Grid') { $script:MainXaml | Should -Match "x:Name=`"$page$suffix`"" }
+            $script:MainXaml | Should -Match "x:Name=`"Page$page`""
+            $script:MainXaml | Should -Match "x:Name=`"Nav$page`""
+        }
+        foreach ($p in $script:ConsolePages) { $script:MainXaml | Should -Match "x:Name=`"Page$p`""; $script:MainXaml | Should -Match "x:Name=`"Nav$p`"" }
+    }
+}
+
+Describe 'Empty views' {
+    It 'keeps an empty result as empty, so the page does not stay on Loading' {
+        $script:ViewCache = @{}
+        $script:Ui = @{ ChangesView = [pscustomobject]@{ SelectedItem = 'Changes made by agents' }; ChangesAgent = [pscustomobject]@{ SelectedItem = 'All agents' }; ChangesSearch = [pscustomobject]@{ Text = '' }; ChangesGrid = [pscustomobject]@{ ItemsSource = 'unset' }; ChangesCount = [pscustomobject]@{ Text = 'Loading...' }; Period = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ Tag = '7' } } }
+        $key = 'perception-agent-policy-changes|7d|'
+        $script:ViewCache[$key] = @()
+        Show-QueryViewRows 'Changes'
+        $script:Ui.ChangesCount.Text | Should -Be '0 rows'
+        $script:Ui = $null
+    }
+
+    It 'shows no rows, not one blank row, for an agent with nothing in the view' {
+        $script:ViewCache = @{}
+        $script:Ui = @{ ActivityView = [pscustomobject]@{ SelectedItem = 'Defender data tools per agent' }; ActivityAgent = [pscustomobject]@{ SelectedItem = 'Main Agent' }; ActivitySearch = [pscustomobject]@{ Text = '' }; ActivityGrid = [pscustomobject]@{ ItemsSource = 'unset' }; ActivityCount = [pscustomobject]@{ Text = 'Loading...' }; Period = [pscustomobject]@{ SelectedItem = [pscustomobject]@{ Tag = '7' } } }
+        $script:ViewCache['perception-agent-tool-activity|7d|'] = @([pscustomobject]@{ AgentName = 'Triage Agent'; Calls = 3 }, [pscustomobject]@{ AgentName = 'Recon Agent'; Calls = 1 })
+        Show-QueryViewRows 'Activity'
+        @($script:Ui.ActivityGrid.ItemsSource).Count | Should -Be 0
+        $script:Ui.ActivityCount.Text | Should -Be '0 rows'
+        $text = Get-EmptyViewText -Rows $script:ViewCache['perception-agent-tool-activity|7d|'] -Shown @() -Agent 'Main Agent' -Period '7d'
+        $text | Should -BeLike 'Main Agent has no rows in this view in the last 7 days*'
+        $text | Should -BeLike '*Agents with rows: Recon Agent (1), Triage Agent (1).'
+        $script:Ui = $null
+    }
+}
+
+Describe 'Column sorting' {
+    BeforeAll {
+        Initialize-RowComparer
+        $rows = @(
+            [pscustomobject]@{ Name = 'beta'; Calls = '5'; Failed = 2 }
+            [pscustomobject]@{ Name = 'Alpha'; Calls = '40'; Failed = '' }
+            [pscustomobject]@{ Name = ''; Calls = '12'; Failed = 7 }
+        )
+        function Get-SortedNames([string]$Member, [bool]$Descending) {
+            $list = [Collections.ArrayList]::new($rows)
+            $list.Sort([PerceptionAudit.RowComparer]::new($Member, $Descending))
+            @($list | ForEach-Object { $_.Name })
+        }
+    }
+    It 'sorts numbers held as text by value' {
+        (Get-SortedNames 'Calls' $false) -join ',' | Should -Be 'beta,,Alpha'
+        (Get-SortedNames 'Calls' $true) -join ',' | Should -Be 'Alpha,,beta'
+    }
+    It 'compares a column that mixes blanks and numbers, keeping blanks last both ways' {
+        (Get-SortedNames 'Failed' $false) -join ',' | Should -Be 'beta,,Alpha'
+        (Get-SortedNames 'Failed' $true) -join ',' | Should -Be ',beta,Alpha'
+    }
+    It 'sorts text ignoring case, with blanks last' {
+        (Get-SortedNames 'Name' $false) -join ',' | Should -Be 'Alpha,beta,'
+        (Get-SortedNames 'Name' $true) -join ',' | Should -Be 'beta,Alpha,'
+    }
+    It 'sorts a grid and exports rows in the order shown' -Skip:([Threading.Thread]::CurrentThread.GetApartmentState() -ne 'STA') {
+        Add-Type -AssemblyName PresentationFramework
+        $grid = [Windows.Controls.DataGrid]::new()
+        $grid.ItemsSource = $rows
+        Set-GridSort -Grid $grid -Member 'Calls' -Direction 'Descending'
+        (@(Get-GridRows $grid) | ForEach-Object { $_.Calls }) -join ',' | Should -Be '40,12,5'
+    }
+}

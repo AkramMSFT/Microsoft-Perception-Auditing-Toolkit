@@ -23,7 +23,7 @@ let sessionAgents = observed | distinct Agent, EntraAgentID;
 let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
-| extend Agent = trim_end(@"\s*\(Security Copilot\)", AccountDisplayName)
+| extend Agent = replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent")
 | join kind=inner sessionAgents on Agent
 | project AccountObjectId = tostring(AccountObjectId), Agent;
 let agentIdentities = sessionAgents | where isnotempty(EntraAgentID) | project ApplicationId = EntraAgentID, Agent;

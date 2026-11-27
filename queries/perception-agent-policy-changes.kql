@@ -13,7 +13,7 @@ let agentApps = AgentsInfo
 let agentUsers = IdentityInfo
 | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
-| extend UserAgent = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", trim_end(@"\s*\(Security Copilot\)", AccountDisplayName))
+| extend UserAgent = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
 | where UserAgent == "Unresolved agent user" or UserAgent in (perceptionAgentNames)
 | project ActorId = tostring(AccountObjectId), UserAgent;
 union isfuzzy=true
@@ -27,7 +27,7 @@ union isfuzzy=true
   | extend Agent = coalesce(AppAgent, UserAgent, iff(Upn startswith "SecurityCopilotAgentUser-", "Unresolved agent user", ""))
   | where isnotempty(Agent) or (not(perceptionOnly) and isnotempty(AgentType) and AgentType != "notAgentic")
   | project Timestamp = TimeGenerated, Source = "Entra audit", Service = LoggedByService, Category, Operation = OperationName,
-            Agent = trim_end(@"\s*\(Security Copilot\)", coalesce(Agent, AppName, Upn)), ActorType = iff(isnotempty(UserId), strcat("Agent user (", AgentType, ")"), strcat("Agent identity (", AgentType, ")")),
+            Agent = replace_regex(trim_end(@"\s*\(Security Copilot\)", coalesce(Agent, AppName, Upn)), @"([a-z])Agent$", @"\1 Agent"), ActorType = iff(isnotempty(UserId), strcat("Agent user (", AgentType, ")"), strcat("Agent identity (", AgentType, ")")),
             Target = tostring(TargetResources[0].displayName), TargetId = tostring(TargetResources[0].id), Result),
  (IntuneAuditLogs
   | where TimeGenerated > ago(window)

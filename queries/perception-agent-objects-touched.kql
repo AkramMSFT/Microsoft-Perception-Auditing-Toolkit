@@ -1,0 +1,49 @@
+// Every directory and security object a Project Perception agent read or changed through Microsoft Graph, one row per agent and object: object type, id and name, what was asked of it, how many requests worked or failed, and the failure codes
+// Reads GraphAPIAuditEvents, which Advanced Hunting fills without any setup and keeps for 30 days. Requests that list a collection without naming an object are in perception-agent-graph-requests. Azure Resource Manager and Key Vault reads leave no record that hunting can query
+let window = 7d;
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let objectPath = @"^/(?:v1\.0|beta)/(incidents|alerts_v2|users|servicePrincipals|groups|devices|applications|directoryRoles|directoryRoleTemplates|directoryObjects|administrativeUnits|oauth2PermissionGrants|roleManagement/directory/roleAssignments|roleManagement/directory/roleDefinitions)/([^/]+)(/.*)?$";
+let agentUsers = IdentityInfo
+| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+| summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
+| where AgentName == "Unresolved agent user" or AgentName in (perceptionAgentNames)
+| where isempty(agentName) or AgentName == agentName
+| project AccountObjectId = tostring(AccountObjectId), AgentName;
+let agentApps = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(EntraAgentID) and (isempty(agentName) or Name == agentName)
+| summarize arg_max(Timestamp, Name) by ApplicationId = tostring(EntraAgentID)
+| project ApplicationId, AppAgentName = Name;
+let kindOf = dynamic({"users": "user", "groups": "group", "servicePrincipals": "serviceprincipal"});
+let names = ExposureGraphNodes
+| where NodeLabel in ("user", "group", "serviceprincipal", "ai-agent", "managedidentity", "Microsoft Entra OAuth App")
+| mv-expand EntityId = EntityIds
+| extend ObjectId = tolower(extract(@"objectid=([0-9a-fA-F-]{36})", 1, tostring(EntityId.id)))
+| where isnotempty(ObjectId)
+| summarize arg_max(NodeLabel, NodeName) by ObjectId
+| project ObjectId, ObjectName = NodeName, ObjectKind = NodeLabel;
+GraphAPIAuditEvents
+| where Timestamp > ago(window)
+| where AccountObjectId in ((agentUsers | project AccountObjectId)) or (isempty(AccountObjectId) and ApplicationId in ((agentApps | project ApplicationId)))
+| extend Path = replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/")
+| extend ObjectType = extract(objectPath, 1, Path), ObjectId = tolower(extract(objectPath, 2, Path)), Detail = extract(objectPath, 3, Path)
+| where isnotempty(ObjectId)
+| project Timestamp, AccountObjectId, ApplicationId, RequestMethod, ObjectType, ObjectId, Detail, ResponseStatusCode = toint(ResponseStatusCode)
+| lookup kind=leftouter agentUsers on AccountObjectId
+| lookup kind=leftouter agentApps on ApplicationId
+| extend Caller = iff(isnotempty(AccountObjectId), "Agent user", "Agent identity, app-only"), AgentName = iff(isnotempty(AccountObjectId), AgentName, AppAgentName)
+| where isnotempty(AgentName)
+| extend Request = strcat(RequestMethod, " ", iff(isempty(Detail), "(the object)", Detail))
+| summarize Requests = count(), Succeeded = countif(ResponseStatusCode between (200 .. 299)), Failed = countif(ResponseStatusCode >= 400),
+    FailureCodes = make_set_if(ResponseStatusCode, ResponseStatusCode >= 400, 5), Asked = make_set(Request, 10), FailedRequests = make_set_if(Request, ResponseStatusCode >= 400, 5),
+    Changed = countif(RequestMethod in ("POST", "PATCH", "PUT", "DELETE")), FirstRequest = min(Timestamp), LastRequest = max(Timestamp)
+    by AgentName, Caller, ObjectType, ObjectId
+| lookup kind=leftouter names on ObjectId
+| extend Outcome = case(Failed == 0, "Succeeded", Succeeded == 0, "Failed", "Some failed"),
+    FailureMeaning = case(Failed == 0, "", FailureCodes has "404" and isnotempty(ObjectKind) and isnotempty(tostring(kindOf[ObjectType])) and iff(ObjectKind in ("user", "group"), ObjectKind, "serviceprincipal") != tostring(kindOf[ObjectType]), strcat("Not found: the id is a ", ObjectKind, ", asked for as ", ObjectType), FailureCodes has "404", "Not found: the object no longer exists or the id is wrong", FailureCodes has "403", "Access denied: the agent's permissions do not cover it", FailureCodes has "400", "Bad request", "Request failed")
+| project AgentName, ObjectType, ObjectName, ObjectKind, ObjectId, Outcome, Requests, Succeeded, Failed, FailureCodes, FailureMeaning, Asked, FailedRequests, Changed, Caller, FirstRequest, LastRequest
+| order by AgentName asc, Failed desc, Requests desc

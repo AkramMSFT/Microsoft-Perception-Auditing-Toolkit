@@ -1,0 +1,38 @@
+// Every failed tool call by a Project Perception agent, from the Agent 365 observability records, with the Microsoft Graph requests the agent identity made while the tool ran: which object a failed lookup was about and what Graph answered
+// The tool records carry only a generic error and no arguments, so the object comes from GraphAPIAuditEvents in the same agent identity and time span. Tools that do not call Graph (sandbox, file and Azure tools) show no requests
+let window = 7d;
+let agentName = "";
+let objectPath = @"^/(?:v1\.0|beta)/([A-Za-z0-9_]+(?:/directory/[A-Za-z]+)?)/([^/?]+)";
+let registry = AgentsInfo
+| where Timestamp > ago(30d) and isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID);
+let failures = CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| extend d = RawEventData
+| where tostring(d.ChannelName) == "PerceptionPlatform" or tostring(d.AgentName) startswith "Global.Microsoft.Defender."
+| extend Error = coalesce(tostring(d.ErrorMessage), tostring(d.ErrorCode))
+| where isnotempty(Error)
+| extend EntraAgentID = tostring(d.AgentId), InternalName = tostring(d.AgentName)
+| join kind=leftouter registry on EntraAgentID
+| extend AgentName = coalesce(Name, replace_regex(replace_regex(InternalName, @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
+| where isempty(agentName) or AgentName == agentName
+| extend Started = todatetime(d.CreationTime), Ended = todatetime(d.CompletionTime)
+| project AgentName, Tool = tostring(d.ToolName), ToolType = tostring(d.ToolType), Started, Ended, DurationMs = datetime_diff("millisecond", Ended, Started),
+    Error, Session = tostring(d.SessionIdentity), ToolCallId = tostring(d.ToolId), EntraAgentID, InternalName;
+let agentIds = failures | distinct EntraAgentID;
+let graph = GraphAPIAuditEvents
+| where Timestamp > ago(window) and isempty(AccountObjectId) and ApplicationId in (agentIds)
+| extend Path = replace_regex(tostring(parse_url(RequestUri).Path), @"/{2,}", "/")
+| project GraphTime = Timestamp, EntraAgentID = ApplicationId, Request = strcat(RequestMethod, " ", Path), ObjectType = extract(objectPath, 1, Path), ObjectId = tolower(extract(objectPath, 2, Path)), Status = toint(ResponseStatusCode);
+failures
+| join kind=leftouter graph on EntraAgentID
+| where isnull(GraphTime) or GraphTime between ((Started - 2s) .. (Ended + 2s))
+| summarize GraphRequests = countif(isnotnull(GraphTime)), GraphFailed = countif(Status >= 400), FailedGraphRequests = make_set_if(strcat(Status, " ", Request), Status >= 400, 5),
+    Objects = make_set_if(strcat(ObjectType, " ", ObjectId), isnotempty(ObjectId), 5)
+    by AgentName, Tool, ToolType, Started, Ended, DurationMs, Error, Session, ToolCallId, InternalName
+| union (failures | join kind=leftanti (failures | join kind=inner graph on EntraAgentID | where GraphTime between ((Started - 2s) .. (Ended + 2s)) | distinct ToolCallId) on ToolCallId
+    | project AgentName, Tool, ToolType, Started, Ended, DurationMs, Error, Session, ToolCallId, InternalName, GraphRequests = 0, GraphFailed = 0, FailedGraphRequests = dynamic([]), Objects = dynamic([]))
+| summarize arg_max(GraphRequests, *) by ToolCallId
+| extend WhatFailed = case(GraphFailed > 0, strcat("Graph answered ", tostring(FailedGraphRequests[0])), GraphRequests > 0, "Graph requests worked; the tool failed after them", "No Graph request while the tool ran")
+| project Started, AgentName, Tool, WhatFailed, Objects, FailedGraphRequests, GraphRequests, GraphFailed, Error, DurationMs, ToolType, Session, ToolCallId, InternalName
+| order by Started desc

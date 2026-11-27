@@ -1,0 +1,22 @@
+// Every tool call by a Project Perception agent from the Agent 365 observability records: calls, failures, duration and tool type, per agent and tool
+// Covers all tools, including each agent's own MCP tools and sandbox tools, which the SentinelAIToolRun records of the agent user do not; the records carry no tool arguments
+let window = 30d;
+let agentName = "";
+let registry = AgentsInfo
+| where Timestamp > ago(30d) and isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID);
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| extend d = RawEventData
+| where tostring(d.ChannelName) == "PerceptionPlatform" or tostring(d.AgentName) startswith "Global.Microsoft.Defender."
+| extend EntraAgentID = tostring(d.AgentId), InternalName = tostring(d.AgentName)
+| join kind=leftouter registry on EntraAgentID
+| extend AgentName = coalesce(Name, replace_regex(replace_regex(InternalName, @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
+| where isempty(agentName) or AgentName == agentName
+| extend Started = todatetime(d.CreationTime), Ended = todatetime(d.CompletionTime), Error = coalesce(tostring(d.ErrorMessage), tostring(d.ErrorCode))
+| summarize Calls = count(), Failed = countif(isnotempty(Error)), AvgDurationMs = toint(avg(datetime_diff("millisecond", Ended, Started))),
+            MaxDurationMs = max(datetime_diff("millisecond", Ended, Started)), Sessions = dcount(tostring(d.SessionIdentity)), Errors = make_set_if(Error, isnotempty(Error), 3),
+            Platforms = make_set(tostring(d.AgentPlatform)), FirstCall = min(Timestamp), LastCall = max(Timestamp)
+    by AgentName, InternalName, EntraAgentID, Tool = tostring(d.ToolName), ToolType = tostring(d.ToolType)
+| project AgentName, Tool, ToolType, Calls, Failed, AvgDurationMs, MaxDurationMs, Sessions, Errors, Platforms, InternalName, EntraAgentID, FirstCall, LastCall
+| order by AgentName asc, Calls desc

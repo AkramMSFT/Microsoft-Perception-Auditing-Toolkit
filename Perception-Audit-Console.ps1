@@ -146,9 +146,9 @@ $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
 
 # The Perception queries in the order they run. The inventory comes first: the identity, sign-in and directory sources need its agent ids.
 $script:CollectQueries = @(
-    'perception-agent-inventory', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
+    'perception-agent-inventory', 'perception-agent-tool-spans', 'perception-agent-tool-failures', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
     'perception-agent-actions-beyond-tools', 'perception-agent-signins', 'perception-agent-setup-and-role-changes',
-    'perception-agent-graph-requests', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
+    'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
     'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption'
 )
 # Perception is billed by agent outcome. Each outcome-producing agent and the outcome one completed run of it counts as.
@@ -1457,19 +1457,19 @@ function Get-HomeCards {
         $failed = ($rows | ForEach-Object { ConvertTo-Number $_.FailedToolCalls } | Measure-Object -Sum).Sum
         (Format-Count $calls), ('{0} to MCP servers, {1} failed' -f (Format-Count $mcp), (Format-Count $failed))
     }
-    & $card 'inventory' 'Agents' 'Home' {
+    & $card 'inventory' 'Agents' 'Agents' {
         param($rows)
         $agents = @($rows | Where-Object { $_.AgentName -and $_.AgentName -ne 'Unresolved agent user' })
         $risky = @($agents | Where-Object { (ConvertTo-ListText $_.ActiveRiskIndicators) -ne '' })
         (Format-Count $agents.Count), ('{0} with an active risk indicator' -f $risky.Count)
     }
-    & $card 'mcpClients' 'MCP and API clients' 'Coverage' {
+    & $card 'mcpClients' 'MCP and API clients' 'Activity' {
         param($rows)
         $users = @($rows | Select-Object -ExpandProperty User -ErrorAction SilentlyContinue | Select-Object -Unique)
         $apps = @($rows | Select-Object -ExpandProperty Application -ErrorAction SilentlyContinue | Select-Object -Unique)
         (Format-Count $users.Count), ('Users signing in from {0}' -f $(if ($apps) { $apps -join ', ' } else { 'no client outside the portals' }))
     }
-    & $card 'policyChanges' 'Changes made by agents' 'Home' {
+    & $card 'policyChanges' 'Changes made by agents' 'Changes' {
         param($rows)
         (Format-Count $rows.Count), 'Entra, Conditional Access, PIM and Intune changes by Perception agents'
     }
@@ -1566,10 +1566,87 @@ function Invoke-ConsolePack {
 # Rows of a grid that match a search: any cell containing the text, in any case.
 function Select-MatchingRows {
     param([object[]]$Rows, [string]$Text, [string]$Column, [string]$Value)
-    $out = @($Rows)
+    # Nulls are dropped: an empty result passed as an argument arrives as $null, which would show as one blank grid row.
+    $out = @($Rows | Where-Object { $null -ne $_ })
     if ($Column -and $Value -and $Value -ne 'All') { $out = @($out | Where-Object { "$($_.$Column)" -eq $Value }) }
     if ($Text) { $out = @($out | Where-Object { $r = $_; @($r.PSObject.Properties | Where-Object { "$($_.Value)" -like "*$Text*" }).Count -gt 0 }) }
     $out
+}
+
+# The views of the Activity and Changes pages: the query behind each, whether it takes an agent name, and the most days it reads.
+function Get-QueryViews {
+    param([string]$Page)
+    $views = @(
+        [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call, with the Microsoft Graph requests the agent identity made while the tool ran: the object a failed lookup was about and the status Graph returned. The tool records hold only a generic error, so the object is matched by time; when tools run in parallel a request can belong to another call.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Objects each agent touched'; Query = 'perception-agent-objects-touched'; AgentParameter = $true; MaxDays = 30; Note = 'Every user, group, service principal, application, role and other object an agent read or changed through Microsoft Graph, with its name where known, what was asked of it, and whether it worked. FailureMeaning explains failures, such as a user id looked up as a service principal. Azure resource and Key Vault reads are not recorded anywhere hunting can query.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Tool calls with inputs'; Query = 'perception-agent-tool-calls'; AgentParameter = $true; MaxDays = 2; Note = 'Each call to a Defender data tool, such as an advanced hunting query, made as the agent user, with its input parameters, API, duration, tables read and failure. Agents that only use their own tools have none here; see All tool calls per agent. Inputs can hold queries and entity values. Limited to the last 2 days; use the Hunting page for longer.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Defender data tools per agent'; Query = 'perception-agent-tool-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Calls to Defender data tools made as the agent user, with failures, duration and APIs reached, per agent and tool.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Actions beyond tools'; Query = 'perception-agent-actions-beyond-tools'; AgentParameter = $false; MaxDays = 30; Note = 'Mailbox access, incident tags, audit searches and other audited actions by agent users.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Microsoft Graph requests'; Query = 'perception-agent-graph-requests'; AgentParameter = $true; MaxDays = 30; Note = 'Which Graph APIs, incidents, alerts and users each agent read, the permissions in its token, and failed requests.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Sign-ins'; Query = 'perception-agent-signins'; AgentParameter = $false; MaxDays = 30; Note = 'What each agent user and agent identity signed in to, failures and source addresses.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'Perception API calls'; Query = 'perception-api-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Who listed, created or cancelled sessions, read them or downloaded outputs through the Perception API in Microsoft Graph.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users. Needs the AuditLogs and IntuneAuditLogs tables.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Conditional Access changes'; Query = 'perception-agent-conditional-access-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Every Conditional Access change with its actor; ByAgent marks those made by an agent. Needs the AuditLogs table.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Agent setup and role changes'; Query = 'perception-agent-setup-and-role-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who enabled, edited or removed an agent or its trigger, and which roles the agent user received.' }
+    )
+    @($views | Where-Object { -not $Page -or $_.Page -eq $Page })
+}
+
+# The parameters a view's query runs with: the period, capped for the view, and the agent when the query takes one.
+function Get-ViewParameters {
+    param([object]$View, [int]$Days, [string]$Agent)
+    $p = @{ window = "$([Math]::Min($Days, $View.MaxDays))d" }
+    if ($View.AgentParameter -and $Agent) { $p['agentName'] = $Agent }
+    $p
+}
+
+# Rows for one agent, by whichever agent column the query returns.
+function Select-AgentRows {
+    param([object[]]$Rows, [string]$Agent)
+    if (-not $Agent) { return @($Rows | Where-Object { $null -ne $_ }) }
+    $first = @($Rows) | Select-Object -First 1
+    if (-not $first) { return @() }
+    $column = @('AgentName', 'Agent') | Where-Object { $first.PSObject.Properties[$_] } | Select-Object -First 1
+    if (-not $column) { return @($Rows) }
+    @($Rows | Where-Object { "$($_.$column)" -eq $Agent })
+}
+
+# The Agents page rows from the inventory query.
+function ConvertTo-AgentListRow {
+    param([object[]]$Rows)
+    foreach ($r in @($Rows | Sort-Object AgentName)) {
+        [pscustomobject][ordered]@{
+            Agent          = $r.AgentName
+            Coverage       = $r.Coverage
+            RiskIndicators = ConvertTo-ListText $r.ActiveRiskIndicators
+            Platform       = $r.Platform
+            Lifecycle      = $r.LifecycleStatus
+            AgentUser      = $r.AgentUserUpn
+            Events         = ConvertTo-Number $r.Events
+            AgentToolCalls = ConvertTo-Number $r.AgentToolCalls
+            DataToolCalls  = ConvertTo-Number $r.ToolCalls
+            LastActivity   = $r.LastActivity
+            EntraAgentId   = $r.EntraAgentID
+        }
+    }
+}
+
+# The bundled queries for the Hunting page, with the first comment line as the description.
+function Get-QueryCatalog {
+    param([string]$Directory = $script:QueryDir)
+    foreach ($f in Get-ChildItem -LiteralPath $Directory -Filter '*.kql' | Sort-Object Name) {
+        $text = (Get-Content -Raw -LiteralPath $f.FullName) -replace "`r`n", "`n"
+        $first = ($text -split "`n" | Where-Object { $_ -like '//*' } | Select-Object -First 1) -replace '^//\s*', ''
+        [pscustomobject]@{ Name = $f.BaseName; Description = $first; Text = $text }
+    }
+}
+
+# A query typed or changed on the Hunting page.
+function Invoke-RawQuery {
+    param([string]$Text)
+    @(Invoke-HuntingQuery -Text $Text | ForEach-Object { ConvertTo-FlatRow $_ })
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -1749,6 +1826,10 @@ STYLES
       <StackPanel>
         <RadioButton x:Name="NavHome" Content="Home" GroupName="nav" Style="{StaticResource Nav}" IsChecked="True"/>
         <RadioButton x:Name="NavSessions" Content="Sessions" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavAgents" Content="Agents" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavActivity" Content="Activity" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavChanges" Content="Changes" GroupName="nav" Style="{StaticResource Nav}"/>
+        <RadioButton x:Name="NavHunting" Content="Hunting" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavCoverage" Content="Coverage" GroupName="nav" Style="{StaticResource Nav}"/>
       </StackPanel>
     </Border>
@@ -1778,6 +1859,78 @@ STYLES
           </StackPanel>
         </DockPanel>
         <DataGrid x:Name="SessionGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageAgents" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Agents" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="Each Perception agent from the Agent 365 registry, with its Entra agent identity, the agent user it acts as, its active risk indicators and its activity in the last 30 days. Select an agent for every field."/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+            <Button x:Name="AgentActivity" Content="Its activity" Style="{StaticResource Btn}"/>
+            <Button x:Name="AgentSessions" Content="Its sessions" Style="{StaticResource Btn}"/>
+            <Button x:Name="AgentExport" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          </StackPanel>
+          <StackPanel Orientation="Horizontal">
+            <TextBox x:Name="AgentSearch" Width="280" ToolTip="Search every column"/>
+            <TextBlock x:Name="AgentCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+        </DockPanel>
+        <DataGrid x:Name="AgentDetail" DockPanel.Dock="Bottom" Height="240" Margin="0,10,0,0"/>
+        <DataGrid x:Name="AgentGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageActivity" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Activity" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          <StackPanel Orientation="Horizontal">
+            <ComboBox x:Name="ActivityView" Width="260" Margin="0,0,10,0"/>
+            <ComboBox x:Name="ActivityAgent" Width="240" Margin="0,0,10,0"/>
+            <TextBox x:Name="ActivitySearch" Width="240" ToolTip="Search every column"/>
+            <TextBlock x:Name="ActivityCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+        </DockPanel>
+        <TextBlock x:Name="ActivityNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+        <Border x:Name="ActivityEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
+          <TextBlock x:Name="ActivityEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
+        </Border>
+        <DataGrid x:Name="ActivityGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageChanges" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Changes" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What changed in the tenant because of Perception agents: Entra, Conditional Access, PIM and Intune changes they made, every Conditional Access change with its actor, and who set up agents and gave them roles."/>
+        <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
+          <Button x:Name="ChangesExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          <StackPanel Orientation="Horizontal">
+            <ComboBox x:Name="ChangesView" Width="260" Margin="0,0,10,0"/>
+            <ComboBox x:Name="ChangesAgent" Width="240" Margin="0,0,10,0"/>
+            <TextBox x:Name="ChangesSearch" Width="240" ToolTip="Search every column"/>
+            <TextBlock x:Name="ChangesCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+          </StackPanel>
+        </DockPanel>
+        <TextBlock x:Name="ChangesNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+        <Border x:Name="ChangesEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
+          <TextBlock x:Name="ChangesEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
+        </Border>
+        <DataGrid x:Name="ChangesGrid"/>
+      </DockPanel>
+      <DockPanel x:Name="PageHunting" Visibility="Collapsed">
+        <TextBlock DockPanel.Dock="Top" Text="Hunting" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
+        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="The Perception queries from the Agent365-Hunting library. Select one, change it if you like, and run it. Set its window and other parameters in its let lines."/>
+        <ListBox x:Name="QueryList" DockPanel.Dock="Left" Width="300" Margin="0,0,12,0" DisplayMemberPath="Name" BorderBrush="#E5E7EB"/>
+        <DockPanel>
+          <TextBlock x:Name="QueryDescription" DockPanel.Dock="Top" Foreground="#374151" TextWrapping="Wrap" Margin="0,0,0,8"/>
+          <TextBox x:Name="QueryText" DockPanel.Dock="Top" Height="220" AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" VerticalContentAlignment="Top"/>
+          <DockPanel DockPanel.Dock="Top" Margin="0,8,0,8">
+            <TextBlock x:Name="QueryCount" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center"/>
+            <StackPanel Orientation="Horizontal">
+              <Button x:Name="RunQuery" Content="Run" Style="{StaticResource BtnAccent}"/>
+              <Button x:Name="ResetQuery" Content="Reset" Style="{StaticResource Btn}"/>
+              <Button x:Name="CopyQuery" Content="Copy and open Defender" Style="{StaticResource Btn}"/>
+              <Button x:Name="ExportQuery" Content="Export results" Style="{StaticResource Btn}"/>
+            </StackPanel>
+          </DockPanel>
+          <DataGrid x:Name="QueryGrid"/>
+        </DockPanel>
       </DockPanel>
       <DockPanel x:Name="PageCoverage" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Coverage" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
@@ -1862,6 +2015,94 @@ function Get-NamedElements {
     $names
 }
 
+# Sorting by a column header. The grid's own sort compares cells as they are, so numbers held as text sort as text and a column
+# mixing blanks and numbers cannot be compared at all. This sort reads numbers as numbers, keeps blanks last in both directions,
+# and is kept, in the grid's Tag, when the rows change after a search, an agent or a refresh.
+$script:RowComparerSource = @'
+using System;
+using System.Collections;
+using System.Globalization;
+using System.Management.Automation;
+namespace PerceptionAudit {
+    public class RowComparer : IComparer {
+        private readonly string member;
+        private readonly int direction;
+        public RowComparer(string member, bool descending) { this.member = member; this.direction = descending ? -1 : 1; }
+        private static object Read(object row, string name) {
+            if (row == null) return null;
+            PSObject ps = row as PSObject;
+            if (ps != null) { PSPropertyInfo p = ps.Properties[name]; return p == null ? null : p.Value; }
+            System.Reflection.PropertyInfo pi = row.GetType().GetProperty(name);
+            return pi == null ? null : pi.GetValue(row, null);
+        }
+        private static bool IsNumber(object v, out double d) {
+            d = 0;
+            if (v is string) return double.TryParse((string)v, NumberStyles.Float, CultureInfo.InvariantCulture, out d);
+            if (v is bool || v is char || v is DateTime || !(v is IConvertible)) return false;
+            try { d = Convert.ToDouble(v, CultureInfo.InvariantCulture); return true; } catch (Exception) { return false; }
+        }
+        public int Compare(object x, object y) {
+            object a = Read(x, member), b = Read(y, member);
+            if (a is PSObject) a = ((PSObject)a).BaseObject;
+            if (b is PSObject) b = ((PSObject)b).BaseObject;
+            bool ea = a == null || (a is string && ((string)a).Length == 0);
+            bool eb = b == null || (b is string && ((string)b).Length == 0);
+            if (ea || eb) return ea == eb ? 0 : (ea ? 1 : -1);
+            double da, db;
+            if (IsNumber(a, out da) && IsNumber(b, out db)) return direction * da.CompareTo(db);
+            if (a is DateTime && b is DateTime) return direction * ((DateTime)a).CompareTo((DateTime)b);
+            return direction * string.Compare(Convert.ToString(a, CultureInfo.InvariantCulture), Convert.ToString(b, CultureInfo.InvariantCulture), StringComparison.OrdinalIgnoreCase);
+        }
+    }
+}
+'@
+
+function Initialize-RowComparer {
+    if (-not ('PerceptionAudit.RowComparer' -as [type])) { Add-Type -TypeDefinition $script:RowComparerSource -Language CSharp }
+}
+
+function Set-GridSort {
+    param([object]$Grid, [string]$Member, [string]$Direction)
+    if ($null -eq $Grid.ItemsSource) { return }
+    $view = [Windows.Data.CollectionViewSource]::GetDefaultView($Grid.ItemsSource)
+    if ($view -isnot [Windows.Data.ListCollectionView]) { return }
+    Initialize-RowComparer
+    $view.CustomSort = [PerceptionAudit.RowComparer]::new($Member, $Direction -eq 'Descending')
+    foreach ($c in $Grid.Columns) {
+        $c.SortDirection = if ($c.SortMemberPath -eq $Member) { [ComponentModel.ListSortDirection]$Direction } else { $null }
+    }
+}
+
+function Enable-GridSorting {
+    param([hashtable]$Elements)
+    foreach ($grid in @($Elements.Values | Where-Object { $_ -is [Windows.Controls.DataGrid] })) {
+        # A column the grid generates from a PowerShell row has a property of type object, which the grid treats as not sortable.
+        $grid.Add_AutoGeneratingColumn({ param($s, $e) $e.Column.CanUserSort = $true })
+        $grid.Add_Sorting({
+            param($s, $e)
+            $e.Handled = $true
+            Invoke-ConsoleAction 'Sort' {
+                $member = $e.Column.SortMemberPath
+                $direction = if ($e.Column.SortDirection -eq [ComponentModel.ListSortDirection]::Ascending) { 'Descending' } else { 'Ascending' }
+                $s.Tag = @{ Member = $member; Direction = $direction }
+                Set-GridSort -Grid $s -Member $member -Direction $direction
+            }
+        })
+        $grid.Add_AutoGeneratedColumns({
+            param($s)
+            $sort = $s.Tag
+            if ($sort -is [hashtable] -and @($s.Columns | Where-Object SortMemberPath -eq $sort.Member).Count) { Set-GridSort -Grid $s -Member $sort.Member -Direction $sort.Direction }
+        })
+    }
+}
+
+# The rows of a grid in the order shown, so an export follows the sort.
+function Get-GridRows {
+    param([object]$Grid)
+    if ($null -eq $Grid.ItemsSource) { return @() }
+    @([Windows.Data.CollectionViewSource]::GetDefaultView($Grid.ItemsSource) | Where-Object { $null -ne $_ })
+}
+
 function Get-PeriodDays {
     [int]$script:Ui.Period.SelectedItem.Tag
 }
@@ -1895,12 +2136,15 @@ function Show-HomeCards {
     }
 }
 
+$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Activity', 'Changes', 'Hunting', 'Coverage')
+
 function Select-ConsolePage {
     param([string]$Name)
-    foreach ($p in 'Home', 'Sessions', 'Coverage') {
+    foreach ($p in $script:ConsolePages) {
         $script:Ui["Page$p"].Visibility = if ($p -eq $Name) { 'Visible' } else { 'Collapsed' }
         if ($p -eq $Name -and -not $script:Ui["Nav$p"].IsChecked) { $script:Ui["Nav$p"].IsChecked = $true }
     }
+    if ($Name -in 'Activity', 'Changes') { Show-QueryView $Name }
 }
 
 function Show-SessionList {
@@ -1908,6 +2152,155 @@ function Show-SessionList {
     $rows = @(Select-MatchingRows -Rows $script:SessionRows -Text $script:Ui.SessionSearch.Text -Column 'Initiation' -Value $kind)
     $script:Ui.SessionGrid.ItemsSource = $rows
     $script:Ui.SessionCount.Text = '{0:N0} of {1:N0} sessions' -f $rows.Count, @($script:SessionRows).Count
+}
+
+# Activity and Changes pages: one view at a time, read when first shown and kept until Refresh or a new period or agent.
+$script:ViewCache = @{}
+
+function Get-AgentFilter {
+    param([string]$Page)
+    $value = "$($script:Ui["${Page}Agent"].SelectedItem)"
+    if ($value -eq 'All agents') { '' } else { $value }
+}
+
+function Show-QueryView {
+    param([string]$Page)
+    $view = $script:Ui["${Page}View"].SelectedItem
+    if (-not $view) { return }
+    $view = @(Get-QueryViews $Page | Where-Object Label -eq "$view")[0]
+    $agent = Get-AgentFilter $Page
+    $days = Get-PeriodDays
+    $params = Get-ViewParameters -View $view -Days $days -Agent $agent
+    $key = '{0}|{1}|{2}' -f $view.Query, $params.window, $(if ($view.AgentParameter) { $agent } else { '' })
+    $script:Ui["${Page}Note"].Text = '{0} Period: {1}.' -f $view.Note, $params.window
+    if ($script:ViewCache.ContainsKey($key)) { Show-QueryViewRows $Page; return }
+    $script:ViewCache[$key] = $null
+    $script:Ui["${Page}Grid"].ItemsSource = $null
+    $script:Ui["${Page}Count"].Text = 'Loading...'
+    $label = if ($agent) { "$($view.Label) for $agent" } else { $view.Label }
+    Start-ConsoleWork -Label $label -Command 'Invoke-NamedQuery' -Arguments @{ Name = $view.Query; Parameters = $params } -Context @{ Page = $Page; Key = $key; Query = $view.Query } -OnDone {
+        param($out, $err, $ctx)
+        # Assigned in each branch: an if-expression would turn an empty result into $null, which means still loading.
+        if ($err) { $script:ViewCache[$ctx.Key] = @([pscustomobject]@{ Error = (Get-HuntingFailureText -Name $ctx.Query -Message $err) }) }
+        else { $script:ViewCache[$ctx.Key] = @($out) }
+        Show-QueryViewRows $ctx.Page
+    }
+}
+
+# Why a view shows nothing, and which agents do have rows in it when that is known. Empty when there are rows to show.
+function Get-EmptyViewText {
+    param([object[]]$Rows, [object[]]$Shown, [string]$Agent, [string]$Search, [object[]]$AllRows, [string]$Period)
+    if (@($Shown).Count -gt 0) { return '' }
+    $days = $Period -replace 'd$', ''
+    if ($Search -and @($Rows).Count -gt 0) { return "No rows match the search '$Search'." }
+    if (-not $Agent) { return "No rows for this view in the last $days days." }
+    $text = "$Agent has no rows in this view in the last $days days: it has no recorded activity of this kind."
+    $source = @($AllRows | Where-Object { $null -ne $_ })
+    if (-not $source.Count) { $source = @($Rows | Where-Object { $null -ne $_ }) }
+    $first = $source | Select-Object -First 1
+    $column = if ($first) { @('AgentName', 'Agent') | Where-Object { $first.PSObject.Properties[$_] } | Select-Object -First 1 }
+    if ($column) {
+        $with = @($source | Group-Object { "$($_.$column)" } | Where-Object { $_.Name -and $_.Name -notlike 'Unresolved agent user*' } | Sort-Object Count -Descending -Stable | ForEach-Object { '{0} ({1:N0})' -f $_.Name, $_.Count })
+        if ($with.Count) { $text += ' Agents with rows: ' + ($with -join ', ') + '.' }
+    }
+    $text
+}
+
+# Show the cached rows of the page's current view, with the agent and text filters applied.
+function Show-QueryViewRows {
+    param([string]$Page)
+    $view = @(Get-QueryViews $Page | Where-Object Label -eq "$($script:Ui["${Page}View"].SelectedItem)")[0]
+    if (-not $view) { return }
+    $agent = Get-AgentFilter $Page
+    $params = Get-ViewParameters -View $view -Days (Get-PeriodDays) -Agent $agent
+    $key = '{0}|{1}|{2}' -f $view.Query, $params.window, $(if ($view.AgentParameter) { $agent } else { '' })
+    $rows = $script:ViewCache[$key]
+    if ($null -eq $rows) { return }
+    $shown = @(Select-MatchingRows -Rows @(Select-AgentRows -Rows $rows -Agent $agent) -Text $script:Ui["${Page}Search"].Text)
+    $script:Ui["${Page}Grid"].ItemsSource = $shown
+    $script:Ui["${Page}Count"].Text = if (@($rows).Count -eq 0 -or $shown.Count -eq 0) { '0 rows' } else { '{0:N0} of {1:N0} rows' -f $shown.Count, @($rows).Count }
+    $empty = Get-EmptyViewText -Rows $rows -Shown $shown -Agent $agent -Search $script:Ui["${Page}Search"].Text -AllRows $script:ViewCache[('{0}|{1}|' -f $view.Query, $params.window)] -Period $params.window
+    if ($script:Ui["${Page}Empty"]) {
+        $script:Ui["${Page}Empty"].Text = $empty
+        $script:Ui["${Page}EmptyBox"].Visibility = if ($empty) { 'Visible' } else { 'Collapsed' }
+    }
+}
+
+function Initialize-QueryPage {
+    param([string]$Page)
+    $script:Ui["${Page}View"].ItemsSource = @(Get-QueryViews $Page | ForEach-Object { $_.Label })
+    $script:Ui["${Page}View"].SelectedIndex = 0
+    $script:Ui["${Page}Agent"].ItemsSource = @('All agents')
+    $script:Ui["${Page}Agent"].SelectedIndex = 0
+}
+
+# The agent filters list the agents the inventory found, once it has arrived.
+function Update-AgentFilters {
+    $names = @('All agents') + @($script:AgentRows | ForEach-Object { $_.Agent } | Where-Object { $_ -and $_ -ne 'Unresolved agent user' } | Sort-Object -Unique)
+    foreach ($page in 'Activity', 'Changes') {
+        $box = $script:Ui["${page}Agent"]
+        $current = "$($box.SelectedItem)"
+        $box.ItemsSource = $names
+        $box.SelectedItem = if ($names -contains $current) { $current } else { 'All agents' }
+    }
+}
+
+function Show-AgentList {
+    $rows = @(Select-MatchingRows -Rows $script:AgentRows -Text $script:Ui.AgentSearch.Text)
+    $script:Ui.AgentGrid.ItemsSource = $rows
+    $script:Ui.AgentCount.Text = '{0:N0} agents' -f $rows.Count
+}
+
+function Show-AgentDetail {
+    $row = $script:Ui.AgentGrid.SelectedItem
+    if (-not $row) { $script:Ui.AgentDetail.ItemsSource = $null; return }
+    $raw = @($script:Data['inventory'] | Where-Object { $_.AgentName -eq $row.Agent -and "$($_.EntraAgentID)" -eq "$($row.EntraAgentId)" }) | Select-Object -First 1
+    if (-not $raw) { $raw = $row }
+    $script:Ui.AgentDetail.ItemsSource = @($raw.PSObject.Properties | ForEach-Object { [pscustomobject]@{ Field = $_.Name; Value = ConvertTo-ListText $_.Value } })
+}
+
+function Open-AgentActivity {
+    $row = $script:Ui.AgentGrid.SelectedItem
+    if (-not $row) { Set-ConsoleStatus 'Select an agent first.'; return }
+    Update-AgentFilters
+    $script:Ui.ActivityAgent.SelectedItem = $row.Agent
+    Select-ConsolePage 'Activity'
+}
+
+function Open-AgentSessions {
+    $row = $script:Ui.AgentGrid.SelectedItem
+    if (-not $row) { Set-ConsoleStatus 'Select an agent first.'; return }
+    $script:Ui.SessionSearch.Text = $row.Agent
+    Select-ConsolePage 'Sessions'
+}
+
+# Hunting page
+function Show-SelectedQuery {
+    $q = $script:Ui.QueryList.SelectedItem
+    if (-not $q) { return }
+    $script:Ui.QueryDescription.Text = $q.Description
+    $script:Ui.QueryText.Text = ($q.Text -split "`n" | Where-Object { $_ -notlike '//*' }) -join "`r`n"
+}
+
+function Start-HuntingRun {
+    $text = $script:Ui.QueryText.Text
+    if (-not $text.Trim()) { Set-ConsoleStatus 'Type or choose a query first.'; return }
+    $script:Ui.RunQuery.IsEnabled = $false
+    $script:Ui.QueryCount.Text = 'Running...'
+    Start-ConsoleWork -Label 'hunting query' -Command 'Invoke-RawQuery' -Arguments @{ Text = $text } -OnDone {
+        param($out, $err)
+        $script:Ui.RunQuery.IsEnabled = $true
+        if ($err) { $script:Ui.QueryGrid.ItemsSource = $null; $script:Ui.QueryCount.Text = "Failed: $err"; return }
+        $script:HuntingRows = @($out)
+        $script:Ui.QueryGrid.ItemsSource = $script:HuntingRows
+        $script:Ui.QueryCount.Text = '{0:N0} rows' -f $script:HuntingRows.Count
+    }
+}
+
+function Copy-QueryToDefender {
+    [Windows.Clipboard]::SetText($script:Ui.QueryText.Text)
+    Open-Url 'https://security.microsoft.com/v2/advanced-hunting'
+    Set-ConsoleStatus 'The query is on the clipboard; paste it into Advanced hunting.'
 }
 
 # Read the period's data again: each query runs on its own, and the cards and grids fill in as each one returns.
@@ -1918,10 +2311,13 @@ function Start-ConsoleRefresh {
     Show-HomeCards
     Show-SessionList
     $script:Ui.AgentWork.ItemsSource = $null
+    $script:ViewCache = @{}
+    foreach ($page in 'Activity', 'Changes') { if ($script:Ui["Page$page"].Visibility -eq 'Visible') { Show-QueryView $page } }
     $onData = {
         param($out, $err, $ctx)
         if ($err) { $script:DataErrors[$ctx] = $err } else { $script:Data[$ctx] = @($out) }
         if ($ctx -eq 'sessions' -and -not $err) { $script:SessionRows = @(ConvertTo-SessionListRow @($out)); Show-SessionList }
+        if ($ctx -eq 'inventory' -and -not $err) { $script:AgentRows = @(ConvertTo-AgentListRow @($out)); Show-AgentList; Update-AgentFilters }
         if ($ctx -eq 'consumption' -and -not $err) { $script:Ui.AgentWork.ItemsSource = @(Get-AgentWorkRows @($out) | Sort-Object ModelCalls -Descending) }
         Show-HomeCards
     }
@@ -1997,6 +2393,7 @@ function Show-SessionWindow {
     $win = New-ConsoleWindow $script:SessionXaml
     $d = Get-NamedElements -Window $win -Xaml $script:SessionXaml
     $d['Window'] = $win; $d['SessionId'] = $Row.SessionId; $d['Timeline'] = @()
+    Enable-GridSorting $d
     $win.Tag = $d
     $win.Owner = $script:Ui.Window
     $win.Title = "Session $($Row.SessionId)"
@@ -2048,11 +2445,11 @@ function Show-SessionWindow {
     }
     Start-ConsoleWork -Label 'tools' -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-session-tools'; Parameters = @{ sessionId = $Row.SessionId; window = "${days}d" } } -Context $d -OnDone {
         param($out, $err, $x)
-        $x.ToolsGrid.ItemsSource = if ($err) { @([pscustomobject]@{ Error = $err }) } else { @($out) }
+        if ($err) { $x.ToolsGrid.ItemsSource = @([pscustomobject]@{ Error = $err }) } else { $x.ToolsGrid.ItemsSource = @($out) }
     }
     Start-ConsoleWork -Label 'session record' -Command 'Get-SessionRecordRows' -Arguments @{ SessionId = $Row.SessionId } -Context $d -OnDone {
         param($out, $err, $x)
-        $extra = if ($err) { @([pscustomobject]@{ Field = 'Session record'; Value = "Not available: $err" }) } else { @($out) }
+        $extra = @(); if ($err) { $extra = @([pscustomobject]@{ Field = 'Session record'; Value = "Not available: $err" }) } else { $extra = @($out | Where-Object { $null -ne $_ }) }
         $x.SummaryGrid.ItemsSource = @($x.SummaryGrid.ItemsSource) + $extra
     }
 }
@@ -2070,21 +2467,46 @@ function Show-Console {
     $win = New-ConsoleWindow $script:MainXaml
     $script:Ui = Get-NamedElements -Window $win -Xaml $script:MainXaml
     $script:Ui['Window'] = $win
+    Enable-GridSorting $script:Ui
     $script:Ui.Account.Text = "$($Context.Account), tenant $($Context.TenantId)"
     $script:Ui.NotCollected.ItemsSource = @($script:NotCollected | ForEach-Object { "- $_" })
 
     $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
     $script:Ui.NavSessions.Add_Checked({ Select-ConsolePage 'Sessions' })
     $script:Ui.NavCoverage.Add_Checked({ Select-ConsolePage 'Coverage' })
+    $script:Ui.NavAgents.Add_Checked({ Invoke-ConsoleAction 'Open Agents' { Select-ConsolePage 'Agents' } })
+    $script:Ui.NavActivity.Add_Checked({ Invoke-ConsoleAction 'Open Activity' { Select-ConsolePage 'Activity' } })
+    $script:Ui.NavChanges.Add_Checked({ Invoke-ConsoleAction 'Open Changes' { Select-ConsolePage 'Changes' } })
+    $script:Ui.NavHunting.Add_Checked({ Invoke-ConsoleAction 'Open Hunting' { Select-ConsolePage 'Hunting' } })
+    $script:AgentRows = @()
+    foreach ($page in 'Activity', 'Changes') {
+        Initialize-QueryPage $page
+        $script:Ui["${page}View"].Add_SelectionChanged({ param($s) if ($script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Change view' { Show-QueryView ($s.Name -replace 'View$', '') } } })
+        $script:Ui["${page}Agent"].Add_SelectionChanged({ param($s) if ($script:Ui.Window.IsLoaded) { Invoke-ConsoleAction 'Change agent' { Show-QueryView ($s.Name -replace 'Agent$', '') } } })
+        $script:Ui["${page}Search"].Add_TextChanged({ param($s) Invoke-ConsoleAction 'Search' { Show-QueryViewRows ($s.Name -replace 'Search$', '') } })
+        $script:Ui["${page}Export"].Add_Click({ param($s) $pg = $s.Name -replace 'Export$', ''; Invoke-ConsoleAction 'Export' { Save-GridRows -Rows (Get-GridRows $script:Ui["${pg}Grid"]) -Name ("{0}.csv" -f ("$($script:Ui["${pg}View"].SelectedItem)" -replace '\W+', '-').ToLowerInvariant()) } })
+    }
+    $script:Ui.AgentSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search agents' { Show-AgentList } })
+    $script:Ui.AgentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select agent' { Show-AgentDetail } })
+    $script:Ui.AgentActivity.Add_Click({ Invoke-ConsoleAction 'Agent activity' { Open-AgentActivity } })
+    $script:Ui.AgentSessions.Add_Click({ Invoke-ConsoleAction 'Agent sessions' { Open-AgentSessions } })
+    $script:Ui.AgentExport.Add_Click({ Invoke-ConsoleAction 'Export agents' { Save-GridRows -Rows (Get-GridRows $script:Ui.AgentGrid) -Name 'perception-agents.csv' } })
+    $script:Ui.QueryList.ItemsSource = @(Get-QueryCatalog)
+    $script:Ui.QueryList.Add_SelectionChanged({ Invoke-ConsoleAction 'Select query' { Show-SelectedQuery } })
+    $script:Ui.QueryList.SelectedIndex = 0
+    $script:Ui.RunQuery.Add_Click({ Invoke-ConsoleAction 'Run query' { Start-HuntingRun } })
+    $script:Ui.ResetQuery.Add_Click({ Show-SelectedQuery })
+    $script:Ui.CopyQuery.Add_Click({ Invoke-ConsoleAction 'Copy and open Defender' { Copy-QueryToDefender } })
+    $script:Ui.ExportQuery.Add_Click({ Invoke-ConsoleAction 'Export results' { Save-GridRows -Rows $script:HuntingRows -Name 'hunting-results.csv' } })
     $script:Ui.Refresh.Add_Click({ Invoke-ConsoleAction 'Refresh' { Start-ConsoleRefresh; Start-CoverageCheck } })
     $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
     $script:Ui.PackPeriod.Add_Click({ Invoke-ConsoleAction 'Save evidence pack' { Start-PackWork -Mode 'Collect' } })
-    $script:Ui.SessionSearch.Add_TextChanged({ Show-SessionList })
+    $script:Ui.SessionSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search sessions' { Show-SessionList } })
     $script:Ui.SessionInitiation.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Show-SessionList } })
     $script:Ui.SessionGrid.Add_MouseDoubleClick({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenSession.Add_Click({ Invoke-ConsoleAction 'Open session' { Show-SessionWindow $script:Ui.SessionGrid.SelectedItem } })
     $script:Ui.OpenDefender.Add_Click({ Invoke-ConsoleAction 'Open in Defender' { $r = $script:Ui.SessionGrid.SelectedItem; if ($r) { Open-Url "https://security.microsoft.com/perception/session/$($r.SessionId)" } } })
-    $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows @($script:Ui.SessionGrid.ItemsSource) -Name 'perception-sessions.csv' } })
+    $script:Ui.ExportSessions.Add_Click({ Invoke-ConsoleAction 'Export sessions' { Save-GridRows -Rows (Get-GridRows $script:Ui.SessionGrid) -Name 'perception-sessions.csv' } })
 
     $timer = New-Object Windows.Threading.DispatcherTimer
     $timer.Interval = [TimeSpan]::FromMilliseconds(400)
