@@ -1,5 +1,5 @@
 // Project Perception agents: registry record, active risk indicators, Entra agent identity and blueprint, the agent user that acts for each agent, its activity in the window, and the tool calls of its agent identity from the Agent 365 observability records
-// Agent users carry no reference to their agent identity, so they are matched on display name "<agent> (Security Copilot)"; agent users whose display name is still the UPN are left out, because they cannot be tied to an agent
+// Agent users carry no reference to their agent identity, so they are matched on display name "<agent> (Security Copilot)"; agent users whose display name is still the UPN are left out, because they cannot be tied to an agent (such users usually belong to other Security Copilot agents, not Perception agents)
 let window = 30d;
 let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
 let registry = AgentsInfo

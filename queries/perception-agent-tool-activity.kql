@@ -1,5 +1,5 @@
 // Tool calls made by Project Perception agents per agent and tool: calls, failures, calls started without completing, duration, and the APIs reached
-// Agent users whose display name is still the UPN are left out: they cannot be tied to an agent
+// Agent users whose display name is still the UPN are left out: they cannot be tied to an agent, and usually belong to other Security Copilot agents, not Perception agents
 let window = 30d;
 let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
 let agentUsers = IdentityInfo
