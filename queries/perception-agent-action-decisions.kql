@@ -43,6 +43,6 @@ steps
 | extend ApprovalEvidence = case(Step != "Decided an action", "",
                                  isempty(PromptBy), "No message by a person in the session before the decision",
                                  MinutesSincePrompt <= 2, "A person's message came just before the decision",
-                                 "No message just before the decision; the approval may have been given in the portal, which writes no record")
+                                 "No message just before the decision; the approval may have been given in the portal, which is not known to write a record")
 | project StepTime, AgentName, Step, Outcome, LikelyApprover, ApprovalEvidence, ApproverIsStarter, LastPromptBy, LastPromptTime, MinutesSincePrompt, StartedBy, SessionStarted, SessionId, Tool
 | order by StepTime desc
