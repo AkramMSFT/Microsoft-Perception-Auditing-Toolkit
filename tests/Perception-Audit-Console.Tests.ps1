@@ -421,7 +421,7 @@ Describe 'Phase 4 pages' {
     It 'backs every Activity and Changes view with a bundled query' {
         foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }
         @(Get-QueryViews 'Activity').Count | Should -Be 12
-        @(Get-QueryViews 'Changes').Count | Should -Be 4
+        @(Get-QueryViews 'Changes').Count | Should -Be 5
     }
     It 'passes the agent only to queries that take one, and caps the period' {
         $calls = @(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-tool-calls')[0]

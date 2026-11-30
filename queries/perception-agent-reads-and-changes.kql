@@ -1,4 +1,5 @@
 // Whether each Project Perception agent only read or also changed something, as far as the records show: Microsoft Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user, with the change requests and actions listed
+// ActionDecisions counts actions an agent submitted for decision or decided through the unified actions tools; the actions themselves are listed by perception-agent-action-decisions
 // Graph POST requests that only read (hunting queries, getByIds, batch, membership checks) count as reads. Work done only through an agent's own tools, such as the Web App Pen Test Agent's requests to the application it tests, is not in these records
 let window = 7d;
 let agentName = "";
@@ -37,17 +38,19 @@ let toolCalls = CloudAppEvents
 | lookup kind=leftouter (AgentsInfo | where Timestamp > ago(30d) and isnotempty(EntraAgentID) | summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID)) on EntraAgentID
 | extend AgentName = coalesce(Name, replace_regex(replace_regex(tostring(RawEventData.AgentName), @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where AgentName in (perceptionAgentNames) and (isempty(agentName) or AgentName == agentName)
-| summarize AgentToolCalls = count() by AgentName;
+| extend ToolName = tostring(RawEventData.ToolName)
+| summarize AgentToolCalls = count(), ActionDecisions = countif(ToolName in ("unified_actions-submit_reviewed_action", "unified_actions-decide_action")) by AgentName;
 toolCalls
 | join kind=fullouter graph on AgentName
 | extend AgentName = coalesce(AgentName, AgentName1)
 | join kind=fullouter audited on AgentName
 | extend AgentName = coalesce(AgentName, AgentName2)
 | project-away AgentName1, AgentName2
-| extend AgentToolCalls = coalesce(AgentToolCalls, 0), GraphReads = coalesce(GraphReads, 0), GraphChanges = coalesce(GraphChanges, 0), DefenderToolRuns = coalesce(DefenderToolRuns, 0),
+| extend AgentToolCalls = coalesce(AgentToolCalls, 0), ActionDecisions = coalesce(ActionDecisions, 0), GraphReads = coalesce(GraphReads, 0), GraphChanges = coalesce(GraphChanges, 0), DefenderToolRuns = coalesce(DefenderToolRuns, 0),
     AuditedReads = coalesce(AuditedReads, 0), OtherActions = coalesce(OtherActions, 0)
-| extend Verdict = case(GraphChanges == 0 and OtherActions == 0 and (GraphReads + DefenderToolRuns + AuditedReads) > 0, "Only reads recorded",
-                        GraphChanges == 0 and OtherActions == 0, "No reads or changes recorded; work is in its own tools",
-                        "Changes recorded; see ChangeRequests and OtherActionTypes")
-| project AgentName, Verdict, AgentToolCalls, GraphReads, GraphChanges, DefenderToolRuns, AuditedReads, OtherActions, ChangeRequests, OtherActionTypes, ReadMethods
+| extend Verdict = case(GraphChanges > 0 or OtherActions > 0, "Changes recorded; see ChangeRequests and OtherActionTypes",
+                        ActionDecisions > 0, "Actions submitted or decided through its own tools; see perception-agent-action-decisions",
+                        (GraphReads + DefenderToolRuns + AuditedReads) > 0, "Only reads recorded",
+                        "No reads or changes recorded; work is in its own tools")
+| project AgentName, Verdict, AgentToolCalls, ActionDecisions, GraphReads, GraphChanges, DefenderToolRuns, AuditedReads, OtherActions, ChangeRequests, OtherActionTypes, ReadMethods
 | order by AgentName asc

@@ -1,0 +1,48 @@
+// Actions Project Perception agents reviewed, submitted, and decided through the unified actions tools, one row per step, with the session, who started it, and the person whose message came last before the step, which for a decision is normally the approval
+// The records carry no tool arguments, so the action itself and the decision taken are in the Perception portal session only. LikelyApprover is matched by time inside the session, not recorded as an approval; check it in the session when it matters
+let window = 30d;
+let sessionId = "";
+let agentName = "";
+let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let registry = AgentsInfo
+| where Timestamp > ago(30d)
+| summarize arg_max(Timestamp, *) by AgentId
+| where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
+| where isnotempty(ObservabilityID)
+| summarize arg_max(Timestamp, Name) by AgentKey = tostring(ObservabilityID)
+| project AgentKey, RegisteredName = Name;
+let records = CloudAppEvents
+| where Timestamp > ago(window) and ActionType in ("InvokeAgent", "ExecuteToolBySDK")
+| extend d = RawEventData
+| extend InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName)), SessionId = tostring(d.SessionIdentity)
+| where InternalName startswith "Global.Microsoft.Defender." and isnotempty(SessionId) and (isempty(sessionId) or SessionId == sessionId);
+let steps = records
+| where ActionType == "ExecuteToolBySDK" and tostring(d.ToolName) startswith "unified_actions-"
+| extend AgentKey = tostring(d.AgentId), Tool = tostring(d.ToolName), ErrorText = tostring(d.ErrorMessage)
+| lookup kind=leftouter registry on AgentKey
+| extend AgentName = coalesce(RegisteredName, replace_regex(replace_string(InternalName, "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"))
+| where isempty(agentName) or AgentName == agentName
+| extend Step = case(Tool == "unified_actions-review_actions", "Reviewed actions", Tool == "unified_actions-submit_reviewed_action", "Submitted an action for decision",
+                     Tool == "unified_actions-decide_action", "Decided an action", strcat("Other: ", Tool)),
+         Outcome = iff(isempty(ErrorText), "Succeeded", strcat("Failed: ", ErrorText))
+| project StepTime = Timestamp, SessionId, AgentName, Step, Tool, Outcome, StepId = tostring(d.Id);
+let prompts = records
+| where ActionType == "InvokeAgent" and tostring(d.UserId) has "@"
+| project PromptTime = Timestamp, SessionId, PromptBy = tostring(d.UserId);
+let starters = prompts | summarize arg_min(PromptTime, PromptBy) by SessionId | project SessionId, SessionStarted = PromptTime, StartedBy = PromptBy;
+let lastPrompt = steps
+| join kind=inner prompts on SessionId
+| where PromptTime <= StepTime
+| summarize arg_max(PromptTime, PromptBy) by StepId;
+steps
+| lookup kind=leftouter lastPrompt on StepId
+| lookup kind=leftouter starters on SessionId
+| extend LikelyApprover = iff(Step == "Decided an action", PromptBy, ""), LastPromptBy = PromptBy, LastPromptTime = PromptTime,
+         MinutesSincePrompt = iff(isnull(PromptTime), long(null), datetime_diff("minute", StepTime, PromptTime)),
+         ApproverIsStarter = iff(Step == "Decided an action" and isnotempty(PromptBy), PromptBy =~ StartedBy, bool(null))
+| extend ApprovalEvidence = case(Step != "Decided an action", "",
+                                 isempty(PromptBy), "No message by a person in the session before the decision",
+                                 MinutesSincePrompt <= 2, "A person's message came just before the decision",
+                                 "No message just before the decision; the approval may have been given in the portal, which writes no record")
+| project StepTime, AgentName, Step, Outcome, LikelyApprover, ApprovalEvidence, ApproverIsStarter, LastPromptBy, LastPromptTime, MinutesSincePrompt, StartedBy, SessionStarted, SessionId, Tool
+| order by StepTime desc
