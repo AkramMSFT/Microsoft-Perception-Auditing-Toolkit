@@ -168,6 +168,11 @@ Describe 'Rows and files' {
         $r.C | Should -Be ''
         $r.D | Should -Be '{"k":"v"}'
     }
+    It 'keeps a one-item list a list, so it shows without quotes' {
+        $r = ConvertTo-FlatRow ([pscustomobject]@{ Agents = @('Recon Agent') })
+        $r.Agents | Should -Be '["Recon Agent"]'
+        ConvertTo-ListText $r.Agents | Should -Be 'Recon Agent'
+    }
     It 'writes times as ISO 8601 UTC, reading a time with no zone as UTC' {
         ConvertTo-UtcText ([datetime]::SpecifyKind([datetime]'2026-11-26 05:41:48', 'Unspecified')) | Should -Be '2026-11-26T05:41:48.000Z'
         ConvertTo-UtcText ([datetimeoffset]'2026-11-26T09:41:48+04:00') | Should -Be '2026-11-26T05:41:48.000Z'

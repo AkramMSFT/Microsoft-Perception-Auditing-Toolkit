@@ -509,7 +509,7 @@ function ConvertTo-FlatRow {
     foreach ($p in $Row.PSObject.Properties) {
         if ($p.Name -like '*@odata.type') { continue }
         $v = $p.Value
-        $flat[$p.Name] = if ($null -eq $v) { '' } elseif ($v -is [datetime] -or $v -is [datetimeoffset]) { ConvertTo-UtcText $v } elseif ($v -is [string] -or $v -is [ValueType]) { $v } else { $v | ConvertTo-Json -Compress -Depth 12 }
+        $flat[$p.Name] = if ($null -eq $v) { '' } elseif ($v -is [datetime] -or $v -is [datetimeoffset]) { ConvertTo-UtcText $v } elseif ($v -is [string] -or $v -is [ValueType]) { $v } else { ConvertTo-Json -InputObject $v -Compress -Depth 12 }
     }
     [pscustomobject]$flat
 }
@@ -2132,10 +2132,10 @@ STYLES
           <Button x:Name="Refresh" Content="Refresh" Style="{StaticResource Btn}"/>
           <Button x:Name="PackPeriod" Content="Save evidence pack..." Style="{StaticResource BtnAccent}" Margin="0"/>
         </StackPanel>
-        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-          <TextBlock Text="Perception Audit Console" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
-          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="16,4,0,0"/>
-        </StackPanel>
+        <DockPanel VerticalAlignment="Center" Margin="0,0,16,0">
+          <TextBlock DockPanel.Dock="Left" Text="Perception Audit Console" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+          <TextBlock x:Name="Account" Foreground="#6B7280" Margin="16,4,0,0" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
       </DockPanel>
     </Border>
     <Border DockPanel.Dock="Bottom" Background="White" BorderBrush="#E5E7EB" BorderThickness="0,1,0,0" Padding="20,6">
@@ -2179,9 +2179,9 @@ STYLES
             <ComboBox x:Name="SessionInitiation" Width="260" SelectedIndex="0">
               <ComboBoxItem Content="All"/><ComboBoxItem Content="Started by a user"/><ComboBoxItem Content="Automated or started by another agent"/>
             </ComboBox>
-            <TextBlock x:Name="SessionCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
+        <TextBlock x:Name="SessionCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
         <DataGrid x:Name="SessionGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageAgents" Visibility="Collapsed">
@@ -2196,9 +2196,9 @@ STYLES
           </StackPanel>
           <StackPanel Orientation="Horizontal">
             <TextBox x:Name="AgentSearch" Width="280" ToolTip="Search every column"/>
-            <TextBlock x:Name="AgentCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
+        <TextBlock x:Name="AgentCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
         <DataGrid x:Name="AgentDetail" DockPanel.Dock="Bottom" Height="240" Margin="0,10,0,0"/>
         <DataGrid x:Name="AgentGrid"/>
       </DockPanel>
@@ -2214,9 +2214,9 @@ STYLES
           </StackPanel>
           <StackPanel Orientation="Horizontal">
             <TextBox x:Name="PlaybookSearch" Width="280" ToolTip="Search every column, for example an agent name"/>
-            <TextBlock x:Name="PlaybookCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
+        <TextBlock x:Name="PlaybookCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
         <DataGrid x:Name="PlaybookGrid"/>
       </DockPanel>
       <DockPanel x:Name="PageActivity" Visibility="Collapsed">
@@ -2228,9 +2228,9 @@ STYLES
             <ComboBox x:Name="ActivityView" Width="260" Margin="0,0,10,0"/>
             <ComboBox x:Name="ActivityAgent" Width="240" Margin="0,0,10,0"/>
             <TextBox x:Name="ActivitySearch" Width="240" ToolTip="Search every column"/>
-            <TextBlock x:Name="ActivityCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
+        <TextBlock x:Name="ActivityCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
         <TextBlock x:Name="ActivityNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
         <Border x:Name="ActivityEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
           <TextBlock x:Name="ActivityEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
@@ -2246,9 +2246,9 @@ STYLES
             <ComboBox x:Name="ChangesView" Width="260" Margin="0,0,10,0"/>
             <ComboBox x:Name="ChangesAgent" Width="240" Margin="0,0,10,0"/>
             <TextBox x:Name="ChangesSearch" Width="240" ToolTip="Search every column"/>
-            <TextBlock x:Name="ChangesCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
           </StackPanel>
         </DockPanel>
+        <TextBlock x:Name="ChangesCount" DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,8"/>
         <TextBlock x:Name="ChangesNote" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
         <Border x:Name="ChangesEmptyBox" DockPanel.Dock="Top" Visibility="Collapsed" Background="#FFF8E1" BorderBrush="#F2D27A" BorderThickness="1" CornerRadius="6" Padding="12,8" Margin="0,0,0,10">
           <TextBlock x:Name="ChangesEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
@@ -2896,6 +2896,7 @@ function Show-Console {
     $script:Ui['Window'] = $win
     Enable-GridSorting $script:Ui
     $script:Ui.Account.Text = "$($Context.Account), tenant $($Context.TenantId)"
+    $script:Ui.Account.ToolTip = $script:Ui.Account.Text
     $script:Ui.NotCollected.ItemsSource = @($script:NotCollected | ForEach-Object { "- $_" })
 
     $script:Ui.NavHome.Add_Checked({ Select-ConsolePage 'Home' })
