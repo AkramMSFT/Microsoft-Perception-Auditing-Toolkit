@@ -44,7 +44,6 @@ Theme tokens, as in Bulk Actions: canvas `#F3F4F6`, surface white, ink `#1F2937`
 | Agents | Each Perception agent: registry record, risk indicators, agent identity, agent user, blueprint, owners, sponsors, last activity, sign-in summary, setup and role changes | `perception-agent-inventory`, `perception-agent-signins`, `perception-agent-setup-and-role-changes`, Graph identities |
 | Activity | All tool calls per agent, what each agent worked on, failed tool calls, objects each agent touched, Defender data tool calls with inputs, actions beyond tools, Graph requests by agents, Perception API calls, MCP client sign-ins | the matching queries |
 | Changes | Conditional Access, directory, PIM, and Intune changes by agents, and agent setup changes | `perception-agent-conditional-access-changes`, `perception-agent-policy-changes`, `perception-agent-setup-and-role-changes` |
-| Hunting | The Perception query library: pick, edit, run, export, or copy and open Advanced hunting | `queries/` |
 | Coverage | A live check of every source: permission held, table present (`AuditLogs`, `IntuneAuditLogs`, `MicrosoftGraphActivityLogs`), MCP reachable, retention in hunting; plus the known gaps | Each source probed |
 
 Evidence pack, from Sessions or Session: the session summary and outputs, the timeline, the transcript when available, the tool and change tables, and `manifest.json` listing every source, its query or endpoint, the time window, row count, and any error.
@@ -74,7 +73,7 @@ The guide and the query library stay in Agent365-Hunting. The console bundles a 
 | 1. Collector | Command-line `-Collect` and `-Session` with the evidence pack and manifest, replacing the pack collector | Pester tests pass; a run against the lab tenant produces a complete pack |
 | 2. Console core | Launcher, sign-in, update check, Home, Sessions, Session Summary, Timeline and Tools, Coverage, evidence packs from the window; queries run on background threads with the signed-in user's token | Opens from the ZIP on a clean machine |
 | 3. Transcript | MCP client (JSON-RPC over HTTP and event streams, paging, read tools only), browser sign-in for the Security Copilot API through Microsoft Graph Command Line Tools, Transcript tab, `-Transcript` in the pack | Transcript of a live session read: 3,072 messages, every tool request named, summary saved |
-| 4. Remaining pages | Agents (registry, risk, details, links to activity and sessions), Activity and Changes (one view per query, agent filter, cached until refresh), Hunting (every bundled query, editable, run, export, copy to Defender) | Every query in the library reachable from the console |
+| 4. Remaining pages | Agents (registry, risk, details, links to activity and sessions), and Activity and Changes (one view per query, agent filter, cached until refresh) | Each Activity and Changes query reachable from its page |
 | 5. Watch | Scheduled `-Collect` and a waiting-for-input check that writes a file or event a SIEM can pick up | Runs unattended with the chosen sign-in |
 
 ## Out of scope

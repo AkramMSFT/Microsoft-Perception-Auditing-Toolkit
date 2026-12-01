@@ -1955,22 +1955,6 @@ function ConvertTo-AgentListRow {
     }
 }
 
-# The bundled queries for the Hunting page, with the first comment line as the description.
-function Get-QueryCatalog {
-    param([string]$Directory = $script:QueryDir)
-    foreach ($f in Get-ChildItem -LiteralPath $Directory -Filter '*.kql' | Sort-Object Name) {
-        $text = (Get-Content -Raw -LiteralPath $f.FullName) -replace "`r`n", "`n"
-        $first = ($text -split "`n" | Where-Object { $_ -like '//*' } | Select-Object -First 1) -replace '^//\s*', ''
-        [pscustomobject]@{ Name = $f.BaseName; Description = $first; Text = $text }
-    }
-}
-
-# A query typed or changed on the Hunting page.
-function Invoke-RawQuery {
-    param([string]$Text)
-    @(Invoke-HuntingQuery -Text $Text | ForEach-Object { ConvertTo-FlatRow $_ })
-}
-
 # ---------------------------------------------------------------------------------------------
 # Console: background work. A query can take a minute; the window keeps working while it runs. Each piece of work runs on its own
 # thread with this script's functions and the signed-in user's token, and a timer on the window hands its result back.
@@ -2152,7 +2136,6 @@ STYLES
         <RadioButton x:Name="NavPlaybooks" Content="Playbooks" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavActivity" Content="Activity" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavChanges" Content="Changes" GroupName="nav" Style="{StaticResource Nav}"/>
-        <RadioButton x:Name="NavHunting" Content="Hunting" GroupName="nav" Style="{StaticResource Nav}"/>
         <RadioButton x:Name="NavCoverage" Content="Coverage" GroupName="nav" Style="{StaticResource Nav}"/>
       </StackPanel>
     </Border>
@@ -2254,25 +2237,6 @@ STYLES
           <TextBlock x:Name="ChangesEmpty" Foreground="#5B4A12" TextWrapping="Wrap"/>
         </Border>
         <DataGrid x:Name="ChangesGrid"/>
-      </DockPanel>
-      <DockPanel x:Name="PageHunting" Visibility="Collapsed">
-        <TextBlock DockPanel.Dock="Top" Text="Hunting" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
-        <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="The Perception queries from the Agent365-Hunting library. Select one, change it if you like, and run it. Set its window and other parameters in its let lines."/>
-        <ListBox x:Name="QueryList" DockPanel.Dock="Left" Width="300" Margin="0,0,12,0" DisplayMemberPath="Name" BorderBrush="#E5E7EB"/>
-        <DockPanel>
-          <TextBlock x:Name="QueryDescription" DockPanel.Dock="Top" Foreground="#374151" TextWrapping="Wrap" Margin="0,0,0,8"/>
-          <TextBox x:Name="QueryText" DockPanel.Dock="Top" Height="220" AcceptsReturn="True" AcceptsTab="True" TextWrapping="NoWrap" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" VerticalContentAlignment="Top"/>
-          <DockPanel DockPanel.Dock="Top" Margin="0,8,0,8">
-            <TextBlock x:Name="QueryCount" DockPanel.Dock="Right" Foreground="#6B7280" VerticalAlignment="Center"/>
-            <StackPanel Orientation="Horizontal">
-              <Button x:Name="RunQuery" Content="Run" Style="{StaticResource BtnAccent}"/>
-              <Button x:Name="ResetQuery" Content="Reset" Style="{StaticResource Btn}"/>
-              <Button x:Name="CopyQuery" Content="Copy and open Defender" Style="{StaticResource Btn}"/>
-              <Button x:Name="ExportQuery" Content="Export results" Style="{StaticResource Btn}"/>
-            </StackPanel>
-          </DockPanel>
-          <DataGrid x:Name="QueryGrid"/>
-        </DockPanel>
       </DockPanel>
       <DockPanel x:Name="PageCoverage" Visibility="Collapsed">
         <TextBlock DockPanel.Dock="Top" Text="Coverage" FontSize="20" FontWeight="SemiBold" Foreground="#1F2937" Margin="0,0,0,4"/>
@@ -2488,7 +2452,7 @@ function Show-HomeCards {
     }
 }
 
-$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Activity', 'Changes', 'Hunting', 'Coverage')
+$script:ConsolePages = @('Home', 'Sessions', 'Agents', 'Playbooks', 'Activity', 'Changes', 'Coverage')
 
 function Select-ConsolePage {
     param([string]$Name)
@@ -2694,35 +2658,6 @@ function Open-AgentSessions {
     Select-ConsolePage 'Sessions'
 }
 
-# Hunting page
-function Show-SelectedQuery {
-    $q = $script:Ui.QueryList.SelectedItem
-    if (-not $q) { return }
-    $script:Ui.QueryDescription.Text = $q.Description
-    $script:Ui.QueryText.Text = ($q.Text -split "`n" | Where-Object { $_ -notlike '//*' }) -join "`r`n"
-}
-
-function Start-HuntingRun {
-    $text = $script:Ui.QueryText.Text
-    if (-not $text.Trim()) { Set-ConsoleStatus 'Type or choose a query first.'; return }
-    $script:Ui.RunQuery.IsEnabled = $false
-    $script:Ui.QueryCount.Text = 'Running...'
-    Start-ConsoleWork -Label 'hunting query' -Command 'Invoke-RawQuery' -Arguments @{ Text = $text } -OnDone {
-        param($out, $err)
-        $script:Ui.RunQuery.IsEnabled = $true
-        if ($err) { $script:Ui.QueryGrid.ItemsSource = $null; $script:Ui.QueryCount.Text = "Failed: $err"; return }
-        $script:HuntingRows = @($out)
-        $script:Ui.QueryGrid.ItemsSource = $script:HuntingRows
-        $script:Ui.QueryCount.Text = '{0:N0} rows' -f $script:HuntingRows.Count
-    }
-}
-
-function Copy-QueryToDefender {
-    [Windows.Clipboard]::SetText($script:Ui.QueryText.Text)
-    Open-Url 'https://security.microsoft.com/v2/advanced-hunting'
-    Set-ConsoleStatus 'The query is on the clipboard; paste it into Advanced hunting.'
-}
-
 # Read the period's data again: each query runs on its own, and the cards and grids fill in as each one returns.
 function Start-ConsoleRefresh {
     $days = Get-PeriodDays
@@ -2905,7 +2840,6 @@ function Show-Console {
     $script:Ui.NavAgents.Add_Checked({ Invoke-ConsoleAction 'Open Agents' { Select-ConsolePage 'Agents' } })
     $script:Ui.NavActivity.Add_Checked({ Invoke-ConsoleAction 'Open Activity' { Select-ConsolePage 'Activity' } })
     $script:Ui.NavChanges.Add_Checked({ Invoke-ConsoleAction 'Open Changes' { Select-ConsolePage 'Changes' } })
-    $script:Ui.NavHunting.Add_Checked({ Invoke-ConsoleAction 'Open Hunting' { Select-ConsolePage 'Hunting' } })
     $script:AgentRows = @()
     foreach ($page in 'Activity', 'Changes') {
         Initialize-QueryPage $page
@@ -2920,13 +2854,6 @@ function Show-Console {
     $script:Ui.AgentSessions.Add_Click({ Invoke-ConsoleAction 'Agent sessions' { Open-AgentSessions } })
     $script:Ui.AgentRisks.Add_Click({ Invoke-ConsoleAction 'Agent risks' { Open-AgentRisks } })
     $script:Ui.AgentExport.Add_Click({ Invoke-ConsoleAction 'Export agents' { Save-GridRows -Rows (Get-GridRows $script:Ui.AgentGrid) -Name 'perception-agents.csv' } })
-    $script:Ui.QueryList.ItemsSource = @(Get-QueryCatalog)
-    $script:Ui.QueryList.Add_SelectionChanged({ Invoke-ConsoleAction 'Select query' { Show-SelectedQuery } })
-    $script:Ui.QueryList.SelectedIndex = 0
-    $script:Ui.RunQuery.Add_Click({ Invoke-ConsoleAction 'Run query' { Start-HuntingRun } })
-    $script:Ui.ResetQuery.Add_Click({ Show-SelectedQuery })
-    $script:Ui.CopyQuery.Add_Click({ Invoke-ConsoleAction 'Copy and open Defender' { Copy-QueryToDefender } })
-    $script:Ui.ExportQuery.Add_Click({ Invoke-ConsoleAction 'Export results' { Save-GridRows -Rows $script:HuntingRows -Name 'hunting-results.csv' } })
     $script:Ui.Refresh.Add_Click({ Invoke-ConsoleAction 'Refresh' { Start-ConsoleRefresh; Start-CoverageCheck } })
     $script:Ui.Period.Add_SelectionChanged({ if ($script:Ui.Window.IsLoaded) { Start-ConsoleRefresh } })
     $script:Ui.PackPeriod.Add_Click({ Invoke-ConsoleAction 'Save evidence pack' { Start-PackWork -Mode 'Collect' } })

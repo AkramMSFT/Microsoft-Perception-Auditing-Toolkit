@@ -451,11 +451,6 @@ Describe 'Phase 4 pages' {
         $r.RiskIndicators | Should -Be 'High: Compromised agent owner'
         $r.Events | Should -Be 5
     }
-    It 'lists every bundled query with its description' {
-        $catalog = @(Get-QueryCatalog)
-        $catalog.Count | Should -Be @(Get-ChildItem $script:QueryDir -Filter '*.kql').Count
-        foreach ($q in $catalog) { $q.Description | Should -Not -BeNullOrEmpty; $q.Description | Should -Not -Match '^//' }
-    }
     It 'names the controls the Activity and Changes pages use' {
         foreach ($page in 'Activity', 'Changes') {
             foreach ($suffix in 'View', 'Agent', 'Search', 'Count', 'Export', 'Note', 'Grid') { $script:MainXaml | Should -Match "x:Name=`"$page$suffix`"" }
