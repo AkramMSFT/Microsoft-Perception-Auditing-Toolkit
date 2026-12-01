@@ -17,7 +17,6 @@ The tool is read-only. It changes nothing in the tenant.
 - [Parameter reference](#parameter-reference)
 - [Limitations](#limitations)
 - [Troubleshooting](#troubleshooting)
-- [Development](#development)
 - [Disclaimer](#disclaimer)
 
 ## Features
@@ -172,19 +171,6 @@ The queries in `queries/` are a copy of `queries/10-perception` in the Agent365-
 | Every source returns 0 rows | The run signed in to another tenant (the tenant of the saved sign-in). Pass `-TenantId` |
 | `Perception: sessions` refused with "does not have access to the selected workspace" | The account has no Perception access in that tenant |
 | A hunting source says a table is not available | Send that log to the Microsoft Sentinel workspace connected to Defender |
-
-## Development
-
-```powershell
-# Tests (Pester 6) and lint (PSScriptAnalyzer); CI runs the same on every pull request
-Invoke-Pester -Path ./tests
-Invoke-ScriptAnalyzer -Path ./Perception-Audit-Console.ps1 -Settings ./PSScriptAnalyzerSettings.psd1
-
-# Keep the bundled queries identical to the library
-./tools/Sync-Queries.ps1 -Library ../Agent365-Hunting -Check
-```
-
-The design, including the planned console, transcript, and watch phases, is in [docs/design.md](docs/design.md).
 
 ## Disclaimer
 
