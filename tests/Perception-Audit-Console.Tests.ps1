@@ -415,6 +415,30 @@ Describe 'Perception MCP client' {
         ConvertTo-MessageText ([pscustomobject]@{ a = 1 }) | Should -Be '{"a":1}'
         ConvertTo-MessageText $null | Should -Be ''
     }
+    It 'pairs each approval request with the reply that answered it' {
+        $request = [pscustomobject]@{ timestamp = '2026-12-01T05:00:00Z'; role = 'system'; type = 'agentMessage'; author = [pscustomobject]@{ role = 'agent'; id = 'a1' }
+            content = @([pscustomobject]@{ type = 'data'; data = [pscustomobject]@{ interactionId = 'i1'; kind = 'tool_permission'; prompt = "# Pen Test Plan, ready for your approval`n`n**Target:** https://app.example.com" } }) }
+        $other = [pscustomobject]@{ timestamp = '2026-12-01T05:10:00Z'; role = 'system'; type = 'agentMessage'; author = [pscustomobject]@{ role = 'agent'; id = 'a1' }
+            content = @([pscustomobject]@{ type = 'data'; data = [pscustomobject]@{ interactionId = 'i2'; kind = 'tool_permission'; prompt = 'Apply the firewall rule' } }) }
+        $reply = [pscustomobject]@{ timestamp = '2026-12-01T11:32:00Z'; role = 'user'; type = 'userMessage'; author = [pscustomobject]@{ role = 'user'; id = 'u-123' }
+            content = @([pscustomobject]@{ type = 'data'; data = [pscustomobject]@{ interactionId = 'i1'; decision = 'allow' } }) }
+        $plain = [pscustomobject]@{ timestamp = '2026-12-01T11:33:00Z'; role = 'agent'; type = 'agentMessage'; content = '[not json' }
+        $rows = foreach ($m in $request, $other, $reply, $plain) { ConvertTo-TranscriptRow -Message $m -Agent 'Web App Pen Test Agent' -RunId 'r1' }
+        $out = @(Get-TranscriptApproval -Rows $rows)
+        $out.Count | Should -Be 2
+        $out[0].Request | Should -Be 'Pen Test Plan, ready for your approval'
+        $out[0].Kind | Should -Be 'tool_permission'
+        $out[0].Decision | Should -Be 'allow'
+        $out[0].DecidedBy | Should -Be 'u-123'
+        $out[0].DecidedAt | Should -Be '2026-12-01T11:32:00.000Z'
+        $out[0].WaitedMinutes | Should -Be 392
+        $out[0].Content | Should -Match 'app\.example\.com'
+        $out[1].Decision | Should -Be 'No reply in the transcript'
+        $out[1].DecidedBy | Should -Be ''
+    }
+    It 'finds no approvals in a transcript without requests' {
+        @(Get-TranscriptApproval -Rows @([pscustomobject]@{ Content = 'Looking at the incident' }, $null)).Count | Should -Be 0
+    }
     It 'gives the session window its transcript controls' {
         foreach ($u in 'LoadTranscript', 'ExportTranscript', 'TranscriptSearch', 'TranscriptType', 'HideUsage', 'TranscriptCount', 'MessageText', 'TranscriptGrid') {
             $script:SessionXaml | Should -Match "x:Name=`"$u`""

@@ -1,5 +1,6 @@
-// Actions Project Perception agents reviewed, submitted, and decided through the unified actions tools, one row per step, with the person who decided each action, whether the decision went on to Azure, and the Azure changes made for it
+// Actions Project Perception agents reviewed, submitted, and decided through the unified actions tools, and Web App Pen Test plans recorded as approved, one row per step, with the person who decided each one, whether an action decision went on to Azure, and the Azure changes made for it
 // A person who approves or rejects an action in the portal signs in to the UnifiedActions application seconds before the agent's decide_action call; an approval that changes Azure continues to Azure Resource Manager, and the change is written by UnifiedActions as that person. The records carry no arguments, so whether a decision was an approval or a rejection, and the action itself, are confirmed in the session transcript (decide_action approval_status)
+// A Web App Pen Test plan approval leaves no sign-in: the agent records the approved plan with plan-approval-write_plan_approval, and when the plan waited, the approver's InvokeAgent resumes the session just before it. DecidedBy is the last person who invoked the session before that step; the approver and the decision (allow) are confirmed in the transcript reply to the tool_permission request
 let window = 30d;
 let sessionId = "";
 let agentName = "";
@@ -17,16 +18,23 @@ let records = CloudAppEvents
 | extend d = RawEventData
 | extend InternalName = coalesce(tostring(d.TargetAgentName), tostring(d.AgentName)), SessionId = tostring(d.SessionIdentity)
 | where InternalName startswith "Global.Microsoft.Defender." and isnotempty(SessionId) and (isempty(sessionId) or SessionId == sessionId);
-let steps = records
-| where ActionType == "ExecuteToolBySDK" and tostring(d.ToolName) startswith "unified_actions-"
+let toolSteps = records
+| where ActionType == "ExecuteToolBySDK" and (tostring(d.ToolName) startswith "unified_actions-" or tostring(d.ToolName) == "plan-approval-write_plan_approval")
 | extend AgentKey = tostring(d.AgentId), Tool = tostring(d.ToolName), ErrorText = tostring(d.ErrorMessage)
 | lookup kind=leftouter registry on AgentKey
 | extend AgentName = coalesce(RegisteredName, replace_regex(replace_string(InternalName, "Global.Microsoft.Defender.", ""), @"([a-z])([A-Z])", @"\1 \2"))
 | where isempty(agentName) or AgentName == agentName
 | extend Step = case(Tool == "unified_actions-review_actions", "Reviewed actions", Tool == "unified_actions-submit_reviewed_action", "Submitted an action for decision",
-                     Tool == "unified_actions-decide_action", "Decided an action", strcat("Other: ", Tool)),
+                     Tool == "unified_actions-decide_action", "Decided an action", Tool == "plan-approval-write_plan_approval", "Recorded an approved pen test plan", strcat("Other: ", Tool)),
          Outcome = iff(isempty(ErrorText), "Succeeded", strcat("Failed: ", ErrorText))
 | project StepTime = Timestamp, SessionId, AgentName, Step, Tool, Outcome, StepId = tostring(d.Id);
+// The agent writes the approved plan several times while it repairs and updates it, so one row per session at the first write
+let steps = union
+    (toolSteps | where Step != "Recorded an approved pen test plan"),
+    (toolSteps | where Step == "Recorded an approved pen test plan"
+     | summarize arg_min(StepTime, *), Writes = count(), Failed = countif(Outcome != "Succeeded") by SessionId
+     | extend Outcome = strcat(iff(Failed == 0, "Succeeded", "Some writes failed"), iff(Writes == 1, "; the plan was written once", strcat("; the plan was written ", tostring(Writes), " times")))
+     | project StepTime, SessionId, AgentName, Step, Tool, Outcome, StepId);
 let decisions = steps | where Step == "Decided an action";
 // The decider's sign-ins through UnifiedActions: the portal to UnifiedActions, UnifiedActions to Threat Protection, and to Azure Resource Manager when the decision changes Azure
 let uaSignIns = EntraIdSignInEvents
@@ -61,13 +69,17 @@ steps
 | lookup kind=leftouter applied on StepId
 | lookup kind=leftouter lastPrompt on StepId
 | lookup kind=leftouter starters on SessionId
-| extend IsDecision = Step == "Decided an action"
+| extend IsPlan = Step == "Recorded an approved pen test plan"
+| extend IsDecision = Step == "Decided an action" or IsPlan
 | extend DecidedBy = iff(IsDecision, coalesce(DecidedBy, PromptBy), ""),
          DecisionEvidence = case(not(IsDecision), "",
+                                 IsPlan and isnotempty(PromptTime) and datetime_diff("minute", StepTime, PromptTime) <= 5 and PromptTime > SessionStarted, strcat("Resumed the session ", tostring(datetime_diff("second", StepTime, PromptTime)), " s before the plan was recorded; confirm the reply in the transcript"),
+                                 IsPlan and isnotempty(PromptBy), "The last person who invoked the session before the plan was recorded; confirm the reply in the transcript",
+                                 IsPlan, "No person found in the session; check the session transcript",
                                  isnotempty(SignInTime), strcat("Sign-in to UnifiedActions ", tostring(datetime_diff("second", StepTime, SignInTime)), " s before the decision"),
                                  isnotempty(PromptTime) and datetime_diff("minute", StepTime, PromptTime) <= 2, "A person's message in the session just before the decision; no UnifiedActions sign-in found",
                                  "No UnifiedActions sign-in or message found; check the session transcript"),
-         WentToAzure = case(not(IsDecision), "", WentToAzure == 1, "Yes: an approval that changed Azure", isnotempty(SignInTime), "No: a rejection, or an action outside Azure", "Unknown"),
+         WentToAzure = case(not(IsDecision), "", IsPlan, "Not applicable", WentToAzure == 1, "Yes: an approval that changed Azure", isnotempty(SignInTime), "No: a rejection, or an action outside Azure", "Unknown"),
          DeciderIsStarter = iff(IsDecision and isnotempty(coalesce(DecidedBy, PromptBy)), coalesce(DecidedBy, PromptBy) =~ StartedBy, bool(null))
 | project StepTime, AgentName, Step, Outcome, DecidedBy, DecisionEvidence, WentToAzure, AzureChanges, FirstChange, DeciderIsStarter, StartedBy, SessionStarted, SessionId, Tool
 | order by StepTime desc

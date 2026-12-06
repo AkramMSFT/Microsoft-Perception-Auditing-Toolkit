@@ -1416,6 +1416,62 @@ function ConvertTo-TranscriptRow {
     }
 }
 
+# The approval requests in a transcript and the reply to each. An agent asks with a system message whose data carries an
+# interactionId, a kind such as tool_permission, and the prompt (a Web App Pen Test plan, or a remediation action); the
+# person answers with a user message carrying the same interactionId and the decision. The reply is the only record of who
+# decided and what they decided.
+function Get-TranscriptApproval {
+    param([object[]]$Rows)
+    $requests = [ordered]@{}
+    $replies = @{}
+    foreach ($r in @($Rows | Where-Object { $null -ne $_ })) {
+        $text = "$($r.Content)".Trim()
+        if (-not ($text.StartsWith('[') -or $text.StartsWith('{'))) { continue }
+        try { $items = @($text | ConvertFrom-Json -Depth 32) } catch { continue }
+        foreach ($i in $items) {
+            if ($null -eq $i -or -not $i.PSObject.Properties['data']) { continue }
+            $data = $i.data
+            if ($null -eq $data -or -not $data.PSObject.Properties['interactionId']) { continue }
+            $id = "$($data.interactionId)"
+            if ($data.PSObject.Properties['prompt'] -or $data.PSObject.Properties['kind']) {
+                if (-not $requests.Contains($id)) { $requests[$id] = [pscustomobject]@{ Row = $r; Data = $data } }
+            } elseif (-not $replies.ContainsKey($id)) { $replies[$id] = [pscustomobject]@{ Row = $r; Data = $data } }
+        }
+    }
+    foreach ($id in $requests.Keys) {
+        $q = $requests[$id]
+        $a = $replies[$id]
+        $prompt = "$($q.Data.prompt)"
+        $title = @($prompt -split "`r?`n" | ForEach-Object { ($_ -replace '^[\s#*>-]+', '' -replace '\*\*', '').Trim() } | Where-Object { $_ -match '\w' }) | Select-Object -First 1
+        if ("$title".Length -gt 120) { $title = "$title".Substring(0, 117) + '...' }
+        $decision = ''
+        if ($a) {
+            $decision = if ($a.Data.PSObject.Properties['decision']) { "$($a.Data.decision)" }
+                        else { ($a.Data.PSObject.Properties | Where-Object Name -ne 'interactionId' | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join '; ' }
+        }
+        $waited = ''
+        if ($a) {
+            try {
+                $from = [datetimeoffset]::Parse("$($q.Row.Timestamp)", [Globalization.CultureInfo]::InvariantCulture)
+                $to = [datetimeoffset]::Parse("$($a.Row.Timestamp)", [Globalization.CultureInfo]::InvariantCulture)
+                $waited = [Math]::Round(($to - $from).TotalMinutes, 1)
+            } catch { Write-Verbose 'Unreadable message time.' }
+        }
+        [pscustomobject][ordered]@{
+            RequestedAt   = "$($q.Row.Timestamp)"
+            Agent         = "$($q.Row.Agent)"
+            Kind          = "$($q.Data.kind)"
+            Request       = "$title"
+            Decision      = if ($a) { $decision } else { 'No reply in the transcript' }
+            DecidedAt     = if ($a) { "$($a.Row.Timestamp)" } else { '' }
+            DecidedBy     = if ($a) { @("$($a.Row.Author)" -split ' ')[-1] } else { '' }
+            WaitedMinutes = $waited
+            InteractionId = $id
+            Content       = $prompt
+        }
+    }
+}
+
 # The whole transcript of a session: every message of every agent run, oldest first.
 function Get-SessionTranscript {
     param([string]$SessionId, [int]$MaxMessagesPerRun = 5000)
@@ -1444,6 +1500,8 @@ function Write-TranscriptSources {
     try {
         $rows = @(Get-SessionTranscript -SessionId $SessionId)
         Write-Source -Source 'Perception MCP: transcript' -File 'perception-transcript.csv' -Rows $rows -Started $started -Request $request
+        $approvals = @(Get-TranscriptApproval -Rows $rows)
+        Write-Source -Source 'Perception MCP: approvals' -File 'perception-approvals.csv' -Rows $approvals -Started $started -Request 'Approval requests and replies read from the transcript' -Status $(if ($approvals.Count) { 'ok' } else { 'skipped' }) -ErrorText $(if ($approvals.Count) { '' } else { 'The transcript holds no approval request.' })
     } catch { Write-Source -Source 'Perception MCP: transcript' -File '' -Rows @() -Started $started -Request $request -ErrorText "$($_.Exception.Message)" }
     $started = Get-Date
     try {
@@ -1908,7 +1966,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Activity'; Label = 'Perception API calls'; Query = 'perception-api-activity'; AgentParameter = $false; MaxDays = 30; Note = 'Who listed, created or cancelled sessions, read them or downloaded outputs through the Perception API in Microsoft Graph.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'MCP and API clients'; Query = 'perception-mcp-clients'; AgentParameter = $false; MaxDays = 30; Note = 'Clients outside the portals that signed in to the Security Copilot API, and the sessions their users started within an hour. A time correlation: no record names the client that started a session.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Reads and changes per agent'; Query = 'perception-agent-reads-and-changes'; AgentParameter = $true; MaxDays = 30; Note = 'Whether each agent only read or also changed something, as far as the records show: Graph requests split into reads and changes, Defender data tool runs, and other audited actions by the agent user. Work done only through an agent''s own tools, such as the Web App Pen Test Agent''s requests to the application it tests, is not recorded; actions submitted or decided through the unified actions tools are counted in ActionDecisions.' }
-        [pscustomobject]@{ Page = 'Changes'; Label = 'Action decisions and approvals'; Query = 'perception-agent-action-decisions'; AgentParameter = $true; MaxDays = 30; Note = 'Each action an agent reviewed, submitted or decided through the unified actions tools. DecidedBy is the person who signed in to the UnifiedActions application seconds before the decision, from the Entra sign-in logs. WentToAzure says whether the decision continued to Azure Resource Manager, which an approval that changes Azure does, and AzureChanges lists the changes UnifiedActions then wrote as that person. Whether a decision was an approval or a rejection, and the action itself, are confirmed in the session transcript.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Action decisions and approvals'; Query = 'perception-agent-action-decisions'; AgentParameter = $true; MaxDays = 30; Note = 'Each action an agent reviewed, submitted or decided through the unified actions tools, and each Web App Pen Test plan the agent recorded as approved. For actions, DecidedBy is the person who signed in to the UnifiedActions application seconds before the decision, from the Entra sign-in logs; WentToAzure says whether the decision continued to Azure Resource Manager, which an approval that changes Azure does, and AzureChanges lists the changes UnifiedActions then wrote as that person. For pen test plans, which leave no sign-in, DecidedBy is the last person who invoked the session before the plan was recorded. Whether a decision was an approval or a rejection, and who gave it, are confirmed in the session transcript: open the session, load the transcript and choose Approvals.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users. Needs the AuditLogs and IntuneAuditLogs tables.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Conditional Access changes by agents'; Query = 'perception-agent-conditional-access-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Conditional Access policies an agent created, changed or deleted, from the Microsoft Entra audit log: the actor, the policy, the operation and the state it set (on, off or report-only). An agent counts when Entra marks the actor as an agent, or the actor is a Perception agent identity or agent user. Changes by people and other applications are left out; run perception-agent-conditional-access-changes with agentsOnly = false on the Hunting page for every change. Needs the AuditLogs table.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Agent setup and role changes'; Query = 'perception-agent-setup-and-role-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who enabled, edited or removed an agent or its trigger, and which roles the agent user received.' }
@@ -2732,7 +2790,8 @@ function Start-TranscriptLoad {
             $y.LoadTranscript.IsEnabled = $true
             if ($err) { $y.TranscriptCount.Text = "The transcript could not be read: $err"; return }
             $y.Transcript = @($out)
-            $y.TranscriptType.ItemsSource = @('All') + @($y.Transcript | Select-Object -ExpandProperty Type -Unique | Sort-Object)
+            $y.Approvals = @(Get-TranscriptApproval -Rows $y.Transcript)
+            $y.TranscriptType.ItemsSource = @('All') + @(if ($y.Approvals.Count) { 'Approvals' }) + @($y.Transcript | Select-Object -ExpandProperty Type -Unique | Sort-Object)
             $y.TranscriptType.SelectedIndex = 0
             $y.LoadTranscript.Content = 'Reload transcript'
         }
@@ -2776,10 +2835,17 @@ function Show-SessionWindow {
     $d.TimelineSearch.Add_TextChanged($filter)
     $d.TimelineSource.Add_SelectionChanged($filter)
     $d['Transcript'] = @()
+    $d['Approvals'] = @()
     $d.TranscriptCount.Text = 'The transcript holds every agent message, tool request with its arguments, and tool output. Loading it opens a browser sign-in for the Perception MCP server.'
     $transcriptFilter = {
         param($s)
         $x = [Windows.Window]::GetWindow($s).Tag
+        if ("$($x.TranscriptType.SelectedItem)" -eq 'Approvals') {
+            $rows = @(Select-MatchingRows -Rows $x.Approvals -Text $x.TranscriptSearch.Text)
+            $x.TranscriptGrid.ItemsSource = $rows
+            $x.TranscriptCount.Text = '{0:N0} approval requests. Decision and DecidedBy (a user id) come from the reply in the transcript; select a row for the full request.' -f $rows.Count
+            return
+        }
         $rows = @(Select-MatchingRows -Rows $x.Transcript -Text $x.TranscriptSearch.Text -Column 'Type' -Value "$($x.TranscriptType.SelectedItem)")
         if ($x.HideUsage.IsChecked) { $rows = @($rows | Where-Object { -not ($_.Type -eq 'agentMessage' -and $_.Content -eq 'Usage') }) }
         $x.TranscriptGrid.ItemsSource = $rows
