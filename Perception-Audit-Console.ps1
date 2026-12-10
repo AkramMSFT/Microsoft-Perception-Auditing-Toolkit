@@ -140,8 +140,8 @@ $script:QueryDir = Join-Path $PSScriptRoot 'queries'
 $script:GraphV1 = 'https://graph.microsoft.com/v1.0'
 $script:GraphBeta = 'https://graph.microsoft.com/beta'
 $script:DataRoot = Join-Path $(if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { Join-Path $HOME '.local/share' }) 'Perception-Audit-Console'
-$script:LatestPage = 'https://github.com/AkramMSFT/Perception-Audit-Console#quick-start'
-$script:LatestTree = 'https://api.github.com/repos/AkramMSFT/Perception-Audit-Console/git/trees/main'
+$script:LatestPage = 'https://github.com/AkramMSFT/Microsoft-Perception-Auditing-Toolkit#quick-start'
+$script:LatestTree = 'https://api.github.com/repos/AkramMSFT/Microsoft-Perception-Auditing-Toolkit/git/trees/main'
 $script:UpdateCheckFile = Join-Path $script:DataRoot 'update-check.json'
 
 # The Perception queries in the order they run. The inventory comes first: the identity, sign-in and directory sources need its agent ids.

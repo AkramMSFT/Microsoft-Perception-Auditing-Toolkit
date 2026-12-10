@@ -1,4 +1,4 @@
-# Perception-Audit-Console
+# Microsoft Perception Auditing Toolkit
 
 Collects the audit and logging evidence for Microsoft Perception agents and sessions into one evidence pack: who started each session, what the agents did, which tools and MCP servers they called, what they read through Microsoft Graph, which policies they changed, how they signed in, what was set up, and the work behind Perception consumption.
 

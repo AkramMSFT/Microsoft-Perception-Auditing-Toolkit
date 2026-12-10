@@ -84,6 +84,6 @@ Starting, approving, or stopping sessions; changing agents, playbooks, automatio
 
 | Decision | Options |
 |---|---|
-| Name and repository | `Perception-Audit-Console`, public like Agent365-Bulk-Actions, or private |
+| Name and repository | `Microsoft-Perception-Auditing-Toolkit` on GitHub, public; the tool is the Perception Audit Console |
 | Transcript storage | Kept only in exports the user chooses (proposed), or cached locally for faster reopening |
 | Unattended runs | Delegated only for now (proposed), or app-only once tested |
