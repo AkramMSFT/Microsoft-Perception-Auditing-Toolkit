@@ -1,0 +1,19 @@
+// Who set up or changed Perception billing: the pay-as-you-go service entitlement and Azure Cost Management budgets, from the Azure activity records in CloudAppEvents, one row per operation with its final status
+// Service entitlements (Microsoft.Security/serviceEntitlements) carry Perception billing; budgets are listed because one may cover Perception spend, so check the budget's scope before relying on it
+let window = 30d;
+CloudAppEvents
+| where Timestamp > ago(window) and Application == "Microsoft Azure"
+| extend d = RawEventData
+| extend Operation = tostring(d.operationName)
+| where Operation startswith "Microsoft.Security/serviceEntitlements/" or Operation startswith "Microsoft.CostManagement/budgets/"
+| extend Authorization = parse_json(tostring(d.authorization)), Properties = parse_json(tostring(d.properties))
+| extend OperationId = coalesce(tostring(d.correlationId), tostring(d.operationId), ReportId), Status = tostring(d.status)
+| summarize arg_max(Timestamp, *), Statuses = make_set(Status) by OperationId
+| extend Resource = coalesce(tostring(Properties.entity), tostring(Authorization.scope))
+| extend Kind = iff(Operation startswith "Microsoft.Security/", "Service entitlement", "Budget"),
+         Change = case(Operation endswith "/write", "Created or changed", Operation endswith "/delete", "Removed", Operation),
+         Outcome = case(Statuses has "Succeeded", "Succeeded", Statuses has "Failed", "Failed", Status),
+         Name = extract(@"/([^/]+)$", 1, coalesce(tostring(Properties.entity), tostring(Authorization.scope))),
+         ActorRole = tostring(Authorization.evidence.role)
+| project Timestamp, Kind, Name, Change, Outcome, Actor = AccountDisplayName, ActorObjectId = AccountObjectId, ActorRole, IPAddress, Resource, Operation, OperationId
+| order by Timestamp desc

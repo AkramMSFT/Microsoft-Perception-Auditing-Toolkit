@@ -1,10 +1,12 @@
 // Tools Project Perception agents called, from Agent 365 observability: per session, agent, and tool, whether it is a function, a skill, or an MCP tool, the MCP server, how often it ran, and how often it failed
 // Tool arguments and results are not recorded here, and a skill call does not name the skill; for the query text an agent ran, use perception-agent-tool-calls or perception-session-trail
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 7d;
 let sessionId = "";
 let agentName = "";
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let registry = AgentsInfo
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let registry = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))

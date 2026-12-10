@@ -1,12 +1,14 @@
 // Actions Project Perception agents reviewed, submitted, and decided through the unified actions tools, and Web App Pen Test plans recorded as approved, one row per step, with the person who decided each one, whether an action decision went on to Azure, and the Azure changes made for it
 // A person who approves or rejects an action in the portal signs in to the UnifiedActions application seconds before the agent's decide_action call; an approval that changes Azure continues to Azure Resource Manager, and the change is written by UnifiedActions as that person. The records carry no arguments, so whether a decision was an approval or a rejection, and the action itself, are confirmed in the session transcript (decide_action approval_status)
 // A Web App Pen Test plan approval leaves no sign-in: the agent records the approved plan with plan-approval-write_plan_approval, and when the plan waited, the approver's InvokeAgent resumes the session just before it. DecidedBy is the last person who invoked the session before that step; the approver and the decision (allow) are confirmed in the transcript reply to the tool_permission request
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 30d;
 let sessionId = "";
 let agentName = "";
 let unifiedActionsApp = "58131f34-bef7-4935-999e-0c16b96a1de9";
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let registry = AgentsInfo
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let registry = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))

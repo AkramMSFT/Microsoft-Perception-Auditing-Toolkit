@@ -61,9 +61,9 @@ Evidence pack, from Sessions or Session: the session summary and outputs, the ti
 
 Like Agent 365 Bulk Actions, the console needs no app registration: the user signs in through Microsoft Graph Command Line Tools and every call runs with that user's own rights. An app registration of the customer's own stays optional (`-ClientId`). The one open point is the transcript: the MCP server takes a token for the Security Copilot API, not Microsoft Graph, and the Graph sign-in produces Graph tokens only. Phase 3 first tests whether that token can be had without an app registration; only if it cannot does the transcript need one with delegated `Perception.Operate.All`. Either way the console works without the transcript and shows the Transcript tab as unavailable with the reason.
 
-## Relationship to Agent365-Hunting
+## Relationship to AI-Agent-Security-Hunting
 
-The guide and the query library stay in Agent365-Hunting. The console bundles a copy of `queries/10-perception` and a CI check fails when the copy differs from the library's `main`, so the guide, the queries, and the console cannot drift apart. Once the console covers everything `pack/Export-PerceptionAudit.ps1` does, the guide points to the console and the pack script is retired.
+The guide and the query library stay in AI-Agent-Security-Hunting. The console bundles a copy of `queries/10-perception` and a CI check fails when the copy differs from the library's `main`, so the guide, the queries, and the console cannot drift apart. Once the console covers everything `pack/Export-PerceptionAudit.ps1` does, the guide points to the console and the pack script is retired.
 
 ## Phases
 

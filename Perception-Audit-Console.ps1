@@ -66,7 +66,7 @@
 
 .NOTES
   Not collected, because no API exposes them: session chat, task steps and approvals, prompt and response text, the Insights
-  dashboards, and changes to playbook automation rules and budgets. See the README.
+  dashboards, changes to playbook automation rules, and budgets set on the Cost & usage page. See the README.
 #>
 [CmdletBinding(DefaultParameterSetName = 'Collect')]
 param(
@@ -149,8 +149,14 @@ $script:CollectQueries = @(
     'perception-agent-inventory', 'perception-agent-tool-spans', 'perception-agent-tool-failures', 'perception-agent-tool-activity', 'perception-agent-tool-calls',
     'perception-agent-actions-beyond-tools', 'perception-agent-signins', 'perception-agent-setup-and-role-changes',
     'perception-agent-graph-requests', 'perception-agent-objects-touched', 'perception-agent-work-items', 'perception-agent-reads-and-changes', 'perception-agent-action-decisions', 'perception-agent-risk-indicators', 'perception-agent-conditional-access-changes', 'perception-agent-policy-changes',
-    'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption'
+    'perception-api-activity', 'perception-mcp-clients', 'perception-sessions', 'perception-session-tools', 'perception-consumption', 'perception-billing-changes'
 )
+# Internal agent names (Global.Microsoft.Defender.<Name>) that do not read as the agent's name once split into words.
+$script:InternalAgentNames = @{
+    'InvestigationAgent'  = 'Attack Investigation Agent'
+    'WebAppRedAgent'      = 'Web App Pen Test Agent'
+    'DefenderActionAgent' = 'Web App Risk Reduction Agent'
+}
 # Perception is billed by agent outcome. Each outcome-producing agent and the outcome one completed run of it counts as.
 $script:OutcomeTypes = [ordered]@{
     'Triage Agent'                 = 'Alerts triaged'
@@ -177,7 +183,7 @@ $script:NotCollected = @(
     'Session chat, task steps, and approvals: only through the Perception MCP server transcript (-Session -Transcript, or the Transcript tab in the console); the Perception portal shows them too.',
     'Prompt and response text: in no audit record; the MCP transcript holds the agents'' messages, tool requests with arguments, and tool outputs.',
     'Insights dashboards (Agent activity, AI estate and risk, Cost and usage): portal only.',
-    'Changes to playbook automation rules and budgets, and calls to the Perception MCP server tools: no audit record found.'
+    'Changes to playbook automation rules, budgets set on the Cost & usage page, and calls to the Perception MCP server tools: no audit record found.'
 )
 
 # ---------------------------------------------------------------------------------------------
@@ -265,6 +271,33 @@ function Test-SignInPromptPossible {
 
 function Test-SavedSignIn { Test-Path -LiteralPath $script:SavedSignInPath }
 
+function Resolve-TenantGuid {
+    param([string]$Tenant)
+    $guid = [guid]::Empty
+    if ([guid]::TryParse($Tenant, [ref]$guid)) { return $guid.ToString() }
+    if ($Tenant -notmatch '^[A-Za-z0-9.-]+$') { return '' }
+    try {
+        $issuer = (Invoke-RestMethod -Uri "https://login.microsoftonline.com/$Tenant/v2.0/.well-known/openid-configuration" -TimeoutSec 15).issuer
+        if ($issuer -match '([0-9a-fA-F-]{36})') { return $Matches[1].ToLowerInvariant() }
+    } catch { Write-Verbose $_.Exception.Message }
+    ''
+}
+
+# The Graph module reuses the saved sign-in whatever tenant is asked for, and a saved sign-in for another tenant makes every
+# request fail after the new sign-in. Before signing in to another tenant, the saved sign-in is kept beside it under its tenant
+# id, and one kept earlier for the tenant asked for is put back, so moving between tenants needs no new sign-in each time.
+function Select-SavedSignInForTenant {
+    param([string]$Tenant)
+    if (-not $Tenant -or -not (Test-SavedSignIn)) { return }
+    try { $savedTenant = "$((Get-Content -LiteralPath $script:SavedSignInPath -Raw | ConvertFrom-Json).tenantId)".ToLowerInvariant() } catch { return }
+    $wanted = Resolve-TenantGuid $Tenant
+    if (-not $wanted -or -not $savedTenant -or $wanted -eq $savedTenant) { return }
+    $folder = Split-Path -Parent $script:SavedSignInPath
+    Move-Item -LiteralPath $script:SavedSignInPath -Destination (Join-Path $folder "mg.authrecord.$savedTenant.json") -Force
+    $kept = Join-Path $folder "mg.authrecord.$wanted.json"
+    if (Test-Path -LiteralPath $kept) { Move-Item -LiteralPath $kept -Destination $script:SavedSignInPath -Force }
+}
+
 # A failed, cancelled or interrupted (Ctrl+C) attempt makes the Graph module delete the saved sign-in, so it is put back in finally,
 # which also runs when the attempt is stopped.
 function Invoke-KeepingSavedSignIn {
@@ -315,6 +348,7 @@ function New-ConnectSettings {
 function Connect-GraphSession {
     param([hashtable]$Connect, [switch]$DeviceCode, [switch]$Fresh)
     if (-not $Connect.ContainsKey('TenantId')) { $Connect = $Connect + @{ TenantId = (Get-SignInTenant -Fresh:$Fresh) } }
+    Select-SavedSignInForTenant "$($Connect['TenantId'])"
     $person = Test-SignInPromptPossible
     $viaCode = {
         $c = $Connect.Clone(); $c['UseDeviceCode'] = $true
@@ -571,7 +605,7 @@ function Write-Source {
         Error   = $ErrorText
     })
     $colour = switch ($state) { 'ok' { 'Gray' } 'failed' { 'Red' } default { 'Yellow' } }
-    Write-Host ('{0,-40} {1,-8} {2,7} rows  {3}' -f $Source, $state, $list.Count, $ErrorText) -ForegroundColor $colour
+    Write-Host ('{0,-54} {1,-8} {2,7} rows  {3}' -f $Source, $state, $list.Count, $ErrorText) -ForegroundColor $colour
 }
 
 $script:Extensions = @{ 'text/markdown' = '.md'; 'text/plain' = '.txt'; 'text/html' = '.html'; 'text/csv' = '.csv'; 'application/json' = '.json'; 'application/pdf' = '.pdf'; 'image/png' = '.png'; 'image/svg+xml' = '.svg' }
@@ -686,8 +720,8 @@ function ConvertTo-SessionRow {
         InitiatedByAppId     = $by.application.id
         InitiatedByApp       = $by.application.displayName
         InitiatedByAgentId   = $by.agent.id
-        InitiatedByAgent     = $by.agent.displayName
-        Agents               = (@($Runs | ForEach-Object { $_.agent.displayName } | Select-Object -Unique) -join '; ')
+        InitiatedByAgent     = Get-AgentDisplayName $by.agent.displayName
+        Agents               = (@($Runs | ForEach-Object { Get-AgentDisplayName $_.agent.displayName } | Select-Object -Unique) -join '; ')
         Inputs               = Format-SessionInput $Inputs
         Outputs              = $OutputCount
         Tags                 = (@($SessionRecord.tags) -join '; ')
@@ -699,7 +733,7 @@ function ConvertTo-AgentRunRow {
     [pscustomobject]@{
         SessionId          = $SessionId
         RunId              = $Run.id
-        AgentName          = $Run.agent.displayName
+        AgentName          = Get-AgentDisplayName $Run.agent.displayName
         AgentApplicationId = $Run.agent.applicationId
         AgentDefinition    = $Run.agent.definitionName
         Status             = $Run.status
@@ -899,6 +933,39 @@ function Invoke-AuditSearch {
     [pscustomobject]@{ Rows = @($rows | Sort-Object CreatedDateTime); Note = $note; QueryId = $created.id }
 }
 
+# Without a date filter the sessions API returns only sessions updated in the last 7 days, and a filter that starts 30 days
+# back can be refused, so the period is read in windows of at most 7 days on createdDateTime.
+function Get-PerceptionSessionWindow {
+    param([datetime]$Start, [datetime]$End, [int]$WindowDays = 7)
+    $from = $Start.ToUniversalTime(); $last = $End.ToUniversalTime()
+    while ($from -lt $last) {
+        $to = if ($from.AddDays($WindowDays) -lt $last) { $from.AddDays($WindowDays) } else { $last }
+        [pscustomobject]@{ Start = $from; End = $to }
+        $from = $to
+    }
+}
+
+function Get-PerceptionSessionList {
+    param([datetime]$Start, [datetime]$End)
+    $seen = @{}
+    foreach ($w in (Get-PerceptionSessionWindow -Start $Start -End $End)) {
+        $iso = 'yyyy-MM-ddTHH:mm:ssZ'; $inv = [cultureinfo]::InvariantCulture
+        $filter = [uri]::EscapeDataString("createdDateTime ge $($w.Start.ToString($iso, $inv)) and createdDateTime le $($w.End.ToString($iso, $inv))")
+        foreach ($s in (Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions?`$filter=$filter&`$top=100")) {
+            if ($s.id -and -not $seen.ContainsKey("$($s.id)")) { $seen["$($s.id)"] = $true; $s }
+        }
+    }
+}
+
+# The agent's name as people know it: some records carry the internal name Global.Microsoft.Defender.<Name> instead.
+function Get-AgentDisplayName {
+    param([string]$Name)
+    if ($Name -notlike 'Global.Microsoft.Defender.*') { return $Name }
+    $short = $Name.Substring(26)
+    if ($script:InternalAgentNames.ContainsKey($short)) { return $script:InternalAgentNames[$short] }
+    [regex]::Replace($short, '([a-z])([A-Z])', '$1 $2')
+}
+
 function Get-OutcomeType {
     param([string]$AgentName)
     foreach ($k in $script:OutcomeTypes.Keys) { if ($AgentName -eq $k) { return $script:OutcomeTypes[$k] } }
@@ -1007,12 +1074,11 @@ function Invoke-Collect {
         $errors = @(); $sessionRows = @(); $runRows = @(); $outputRows = @()
         $agentAppIds = @($agents | Where-Object { $_.EntraAgentID } | ForEach-Object { "$($_.EntraAgentID)" })
         try {
-            $sessions = @(Get-GraphAll "$script:GraphBeta/security/agenticSecurity/sessions?`$top=100" | Where-Object { $_.createdDateTime -and ([datetime]$_.createdDateTime).ToUniversalTime() -ge $now.AddDays(-$Days) } |
-                Sort-Object { [datetime]$_.createdDateTime } -Descending | Select-Object -First $MaxSessions)
+            $sessions = @(Get-PerceptionSessionList -Start $now.AddDays(-$Days) -End $now | Sort-Object { [datetime]$_.createdDateTime } -Descending | Select-Object -First $MaxSessions)
             $listed = $true
             foreach ($s in $sessions) {
                 $detail = Get-SessionDetail -SessionRecord $s -Download:$DownloadOutputs -Folder (Join-Path $script:PackDir 'session-outputs')
-                if ($AgentName -and -not ($detail.RawRuns | Where-Object { $_.agent.displayName -eq $AgentName -or $agentAppIds -contains "$($_.agent.applicationId)" })) { continue }
+                if ($AgentName -and -not ($detail.RawRuns | Where-Object { (Get-AgentDisplayName $_.agent.displayName) -eq $AgentName -or $agentAppIds -contains "$($_.agent.applicationId)" })) { continue }
                 $sessionRows += $detail.Row; $runRows += $detail.Runs; $outputRows += $detail.Outputs
                 $errors += @($detail.Errors | ForEach-Object { "$($s.id) $_" })
             }
@@ -1074,12 +1140,13 @@ function Invoke-Collect {
         if ($IncludeToolRunsFromAudit) {
             $started = Get-Date
             $request = "POST /v1.0/security/auditLog/queries, $AuditDays days, SentinelAIToolRunCompleted by agent users"
-            $upns = @($agents | Where-Object { $_.AgentUserUpn } | ForEach-Object { $_.AgentUserUpn })
-            try {
-                if (-not $upns) { throw 'No agent user UPNs found to filter tool runs.' }
+            $upns = @($agents | Where-Object { $_.AgentUserUpn } | ForEach-Object { $_.AgentUserUpn } | Select-Object -Unique)
+            if (-not $upns) {
+                Write-Source -Source 'Audit: tool runs' -File '' -Rows @() -Started $started -Request $request -Status 'skipped' -ErrorText 'No agent user is known yet: agent users appear once an agent has run, and in IdentityInfo up to a day after it is set up.'
+            } else { try {
                 $result = Invoke-AuditSearch -Start $start -End $now -Operations @('SentinelAIToolRunCompleted') -UserPrincipalNames $upns
                 Write-Source -Source 'Audit: tool runs' -File 'audit-tool-runs.csv' -Rows $result.Rows -Started $started -Request $request -ErrorText $result.Note -Status $(if ($result.Note) { 'partial' })
-            } catch { Write-Source -Source 'Audit: tool runs' -File '' -Rows @() -Started $started -Request $request -ErrorText $_.Exception.Message }
+            } catch { Write-Source -Source 'Audit: tool runs' -File '' -Rows @() -Started $started -Request $request -ErrorText $_.Exception.Message } }
         }
     }
     @($agents).Count
@@ -1477,7 +1544,7 @@ function Get-SessionTranscript {
     param([string]$SessionId, [int]$MaxMessagesPerRun = 5000)
     $runs = @(Get-McpPaged -Name 'list_agent_runs' -Arguments @{ sessionId = $SessionId })
     $rows = foreach ($run in $runs) {
-        $agent = if ($run.agent) { "$($run.agent.displayName)" } else { '' }
+        $agent = if ($run.agent) { Get-AgentDisplayName "$($run.agent.displayName)" } else { '' }
         foreach ($m in (Get-McpPaged -Name 'get_agent_run_messages' -Arguments @{ sessionId = $SessionId; agentRunId = "$($run.id)"; pageSize = 200 } -Max $MaxMessagesPerRun)) {
             ConvertTo-TranscriptRow -Message $m -Agent $agent -RunId "$($run.id)"
         }
@@ -1872,7 +1939,8 @@ function Get-CoverageProbeRows {
     $count = {
         param([string]$Text)
         $r = @(Invoke-HuntingQuery -Text $Text)
-        if ($r) { ConvertTo-Number ($r[0].PSObject.Properties | Select-Object -First 1).Value } else { 0 }
+        # Graph puts a "<column>@odata.type" property before the value, so the count is the first property without one.
+        if ($r) { ConvertTo-Number ($r[0].PSObject.Properties | Where-Object Name -notlike '*@odata.type' | Select-Object -First 1).Value } else { 0 }
     }
     $probe = {
         param([string]$Area, [string]$Check, [scriptblock]$Test)
@@ -1953,7 +2021,7 @@ function Select-MatchingRows {
 function Get-QueryViews {
     param([string]$Page)
     $views = @(
-        [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments.' }
+        [pscustomobject]@{ Page = 'Activity'; Label = 'All tool calls per agent'; Query = 'perception-agent-tool-spans'; AgentParameter = $true; MaxDays = 30; Note = 'Every tool each agent called, its own MCP and sandbox tools included, from the Agent 365 observability records: calls, failures, duration and sessions. These records carry no tool arguments. Double-click a row, or select it and Calls..., for each call with its session.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Failed tool calls'; Query = 'perception-agent-tool-failures'; AgentParameter = $true; MaxDays = 30; Note = 'Each failed tool call and what failed: the Defender data tool run behind it, with its failure reason and input (such as a hunting query with an unknown column, an invalid IP address or a file not found), or the Microsoft Graph requests made while it ran, with the object and status. The tool records hold only a generic error, so these are matched by agent, tool and time; when tools run in parallel a match can belong to another call.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'Risk indicators per agent'; Query = 'perception-agent-risk-indicators'; AgentParameter = $true; MaxDays = 30; Note = 'The risk indicators Defender keeps on each agent in the Agent 365 registry: severity, title, whether it is an exposure (a weakness, such as a compromised owner) or blast radius (how much harm misuse could do, such as a critical resource), the description, the evidence behind it and when it was last updated. Evidence can name people. Defender shows the same indicators on the agent''s page in the Agent 365 inventory.' }
         [pscustomobject]@{ Page = 'Activity'; Label = 'What each agent worked on'; Query = 'perception-agent-work-items'; Command = 'Invoke-WorkItemsQuery'; AgentParameter = $true; MaxDays = 30; Note = 'The incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators and emails each agent read or named: from its Graph requests, its Defender data tool inputs, alert ids in its hunting queries, and email previews. Names come from Defender hunting, then from Microsoft Graph (NameSource). Work done only through an agent''s own tools, such as the Web App agents'' targets, is not recorded with its target.' }
@@ -1970,6 +2038,7 @@ function Get-QueryViews {
         [pscustomobject]@{ Page = 'Changes'; Label = 'Changes made by agents'; Query = 'perception-agent-policy-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Entra, Conditional Access, Global Secure Access, PIM and Intune changes by Perception agent identities or agent users. Needs the AuditLogs and IntuneAuditLogs tables.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Conditional Access changes by agents'; Query = 'perception-agent-conditional-access-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Conditional Access policies an agent created, changed or deleted, from the Microsoft Entra audit log: the actor, the policy, the operation and the state it set (on, off or report-only). An agent counts when Entra marks the actor as an agent, or the actor is a Perception agent identity or agent user. Changes by people and other applications are left out; run perception-agent-conditional-access-changes with agentsOnly = false on the Hunting page for every change. Needs the AuditLogs table.' }
         [pscustomobject]@{ Page = 'Changes'; Label = 'Agent setup and role changes'; Query = 'perception-agent-setup-and-role-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who enabled, edited or removed an agent or its trigger, and which roles the agent user received.' }
+        [pscustomobject]@{ Page = 'Changes'; Label = 'Billing setup and budgets'; Query = 'perception-billing-changes'; AgentParameter = $false; MaxDays = 30; Note = 'Who set up or changed the Perception pay-as-you-go entitlement in Azure, and Azure budgets that may cover Perception spend.' }
     )
     @($views | Where-Object { -not $Page -or $_.Page -eq $Page })
 }
@@ -2265,6 +2334,7 @@ STYLES
         <TextBlock DockPanel.Dock="Top" Foreground="#6B7280" Margin="0,0,0,12" TextWrapping="Wrap" Text="What the agents did in the period, one view at a time: each tool call with its input, the work per tool, other audited actions, Microsoft Graph requests, sign-ins, calls to the Perception API, and clients that reach Perception from outside the portals."/>
         <DockPanel DockPanel.Dock="Top" Margin="0,0,0,10">
           <Button x:Name="ActivityExport" DockPanel.Dock="Right" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+          <Button x:Name="ActivityCalls" DockPanel.Dock="Right" Content="Calls..." Style="{StaticResource Btn}" Visibility="Collapsed" ToolTip="Every call behind the selected row, with its session"/>
           <StackPanel Orientation="Horizontal">
             <ComboBox x:Name="ActivityView" Width="260" Margin="0,0,10,0"/>
             <ComboBox x:Name="ActivityAgent" Width="240" Margin="0,0,10,0"/>
@@ -2362,6 +2432,34 @@ STYLES
         </DockPanel>
       </TabItem>
     </TabControl>
+  </DockPanel>
+</Window>
+'@
+
+$script:CallsXaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Tool calls" Width="1200" Height="700" MinWidth="800" MinHeight="400" WindowStartupLocation="CenterOwner"
+        Background="#F3F4F6" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+  <Window.Resources>
+STYLES
+  </Window.Resources>
+  <DockPanel Margin="20,16">
+    <DockPanel DockPanel.Dock="Top" Margin="0,0,0,12">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Top">
+        <Button x:Name="OpenCallSession" Content="Open session" Style="{StaticResource BtnAccent}"/>
+        <Button x:Name="ExportCalls" Content="Export" Style="{StaticResource Btn}" Margin="0"/>
+      </StackPanel>
+      <StackPanel>
+        <TextBlock x:Name="Heading" FontSize="18" FontWeight="SemiBold" Foreground="#1F2937"/>
+        <TextBlock x:Name="SubHeading" Foreground="#6B7280" Margin="0,4,0,0" TextWrapping="Wrap"/>
+      </StackPanel>
+    </DockPanel>
+    <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,8">
+      <TextBox x:Name="CallSearch" Width="280" ToolTip="Search every column"/>
+      <TextBlock x:Name="CallCount" Foreground="#6B7280" VerticalAlignment="Center" Margin="12,0,0,0"/>
+    </StackPanel>
+    <TextBlock x:Name="Note" DockPanel.Dock="Bottom" Foreground="#6B7280" Margin="0,8,0,0" TextWrapping="Wrap"/>
+    <DataGrid x:Name="CallGrid"/>
   </DockPanel>
 </Window>
 '@
@@ -2807,6 +2905,76 @@ function Start-TranscriptLoad {
     }
 }
 
+# The calls behind one row of All tool calls per agent. The row names the agent by its Entra agent id where it has one, because
+# two agents can share a name, and by name otherwise.
+function Get-ToolCallParameters {
+    param([object]$Row, [string]$Window)
+    @{
+        window       = $Window
+        toolName     = "$($Row.Tool)"
+        entraAgentId = "$($Row.EntraAgentID)"
+        agentName    = if ("$($Row.EntraAgentID)") { '' } else { "$($Row.AgentName)" }
+    }
+}
+
+# The session row the session window shows: the one in the Sessions list when the period has it, or one built from the call.
+function Get-CallSessionRow {
+    param([object]$Call)
+    $found = @($script:SessionRows | Where-Object { $_ -and $_.SessionId -eq $Call.SessionId }) | Select-Object -First 1
+    if ($found) { return $found }
+    [pscustomobject][ordered]@{ Started = $Call.Started; Minutes = ''; StartedBy = ''; Agents = $Call.AgentName; SessionId = $Call.SessionId }
+}
+
+function Test-ToolCallView {
+    "$($script:Ui.ActivityView.SelectedItem)" -eq 'All tool calls per agent'
+}
+
+function Show-ToolCallWindow {
+    param([object]$Row)
+    if (-not (Test-ToolCallView) -or -not $Row -or -not ($Row.PSObject.Properties.Name -contains 'Tool')) { Set-ConsoleStatus 'Select a row in All tool calls per agent first.'; return }
+    $window = (Get-ViewParameters -View (@(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-tool-spans')[0]) -Days (Get-PeriodDays) -Agent '').window
+    Write-ConsoleLog "Opening tool calls for $($Row.Tool)"
+    $win = New-ConsoleWindow $script:CallsXaml
+    $d = Get-NamedElements -Window $win -Xaml $script:CallsXaml
+    $d['Window'] = $win; $d['Calls'] = @()
+    Enable-GridSorting $d
+    $win.Tag = $d
+    $win.Owner = $script:Ui.Window
+    $win.Title = "$($Row.AgentName): $($Row.Tool)"
+    $d.Heading.Text = "$($Row.AgentName): $($Row.Tool)"
+    $d.SubHeading.Text = '{0} calls in {1} sessions in the last {2}, {3} failed. Select a call and Open session for its timeline and transcript; the transcript holds the tool arguments.' -f $Row.Calls, $Row.Sessions, ($window -replace 'd$', ' days'), $Row.Failed
+    $d.Note.Text = 'From the Agent 365 observability records (ExecuteToolBySDK). Times are UTC. These records carry no tool arguments or results.'
+    $d.CallCount.Text = 'Loading...'
+    $filter = {
+        param($s)
+        $x = [Windows.Window]::GetWindow($s).Tag
+        $rows = @(Select-MatchingRows -Rows $x.Calls -Text $x.CallSearch.Text)
+        $x.CallGrid.ItemsSource = $rows
+        $x.CallCount.Text = '{0:N0} of {1:N0} calls' -f $rows.Count, @($x.Calls).Count
+    }
+    $d.CallSearch.Add_TextChanged($filter)
+    $open = {
+        param($s)
+        Invoke-ConsoleAction 'Open session' {
+            $x = [Windows.Window]::GetWindow($s).Tag
+            $call = $x.CallGrid.SelectedItem
+            if (-not $call -or -not "$($call.SessionId)") { Set-ConsoleStatus 'Select a call with a session first.'; return }
+            Show-SessionWindow (Get-CallSessionRow $call)
+        }
+    }
+    $d.OpenCallSession.Add_Click($open)
+    $d.CallGrid.Add_MouseDoubleClick($open)
+    $d.ExportCalls.Add_Click({ param($s) Invoke-ConsoleAction 'Export calls' { $x = [Windows.Window]::GetWindow($s).Tag; Save-GridRows -Rows (Get-GridRows $x.CallGrid) -Name ('tool-calls-{0}.csv' -f ("$($x.Window.Title)" -replace '\W+', '-').ToLowerInvariant()) } })
+    $win.Show()
+    Start-ConsoleWork -Label "Tool calls for $($Row.Tool)" -Command 'Invoke-NamedQuery' -Arguments @{ Name = 'perception-agent-tool-call-list'; Parameters = (Get-ToolCallParameters -Row $Row -Window $window) } -Context $d -OnDone {
+        param($out, $err, $x)
+        if ($err) { $x.CallCount.Text = Get-HuntingFailureText -Name 'perception-agent-tool-call-list' -Message $err; return }
+        $x.Calls = @($out | Where-Object { $null -ne $_ })
+        $x.CallGrid.ItemsSource = $x.Calls
+        $x.CallCount.Text = '{0:N0} calls' -f @($x.Calls).Count
+    }
+}
+
 function Show-SessionWindow {
     param([object]$Row)
     if (-not $Row) { Set-ConsoleStatus 'Select a session first.'; return }
@@ -2914,6 +3082,10 @@ function Show-Console {
         $script:Ui["${page}Search"].Add_TextChanged({ param($s) Invoke-ConsoleAction 'Search' { Show-QueryViewRows ($s.Name -replace 'Search$', '') } })
         $script:Ui["${page}Export"].Add_Click({ param($s) $pg = $s.Name -replace 'Export$', ''; Invoke-ConsoleAction 'Export' { Save-GridRows -Rows (Get-GridRows $script:Ui["${pg}Grid"]) -Name ("{0}.csv" -f ("$($script:Ui["${pg}View"].SelectedItem)" -replace '\W+', '-').ToLowerInvariant()) } })
     }
+    $script:Ui.ActivityCalls.Add_Click({ Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } })
+    $script:Ui.ActivityGrid.Add_MouseDoubleClick({ if (Test-ToolCallView) { Invoke-ConsoleAction 'Tool calls' { Show-ToolCallWindow $script:Ui.ActivityGrid.SelectedItem } } })
+    $script:Ui.ActivityView.Add_SelectionChanged({ $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' } })
+    $script:Ui.ActivityCalls.Visibility = if (Test-ToolCallView) { 'Visible' } else { 'Collapsed' }
     $script:Ui.AgentSearch.Add_TextChanged({ Invoke-ConsoleAction 'Search agents' { Show-AgentList } })
     $script:Ui.AgentGrid.Add_SelectionChanged({ Invoke-ConsoleAction 'Select agent' { Show-AgentDetail } })
     $script:Ui.AgentActivity.Add_Click({ Invoke-ConsoleAction 'Agent activity' { Open-AgentActivity } })

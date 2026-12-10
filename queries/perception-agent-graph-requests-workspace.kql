@@ -1,18 +1,20 @@
 // Microsoft Graph requests by Project Perception agents from the Graph activity logs in the connected workspace, for periods longer than the 30 days Advanced Hunting keeps: which APIs each agent called, through the agent user or app-only as the agent identity, which objects it read, and which requests failed
 // Needs the MicrosoftGraphActivityLogs table, which exists when a Microsoft Entra diagnostic setting sends Graph activity logs to the connected workspace. For the last 30 days use perception-agent-graph-requests, which needs no setup. Request bodies are not logged
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 7d;
 let agentName = "";
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
 let objectPath = @"/(incidents|alerts_v2|users|servicePrincipals|groups|devices|applications|directoryRoles|directoryObjects)/([^/]+)";
 let guid = @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}";
-let agentUsers = IdentityInfo
-| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"),
+    (EntraIdSignInEvents | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-" | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId, AccountUpn | extend Timestamp = datetime(2000-01-01))
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
 | where AgentName in (perceptionAgentNames)
 | where isempty(agentName) or AgentName == agentName
 | project UserId = tostring(AccountObjectId), AgentName;
-let agentApps = AgentsInfo
+let agentApps = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))

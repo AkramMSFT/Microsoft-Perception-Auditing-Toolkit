@@ -281,6 +281,115 @@ Describe 'Consumption' {
         $row.Outcome | Should -Be 'Reconnaissance runs'
         $row.PSObject.Properties.Name | Should -Not -Contain 'EstimatedCost'
     }
+    It 'counts the outcome of a run that carries the internal agent name' {
+        $run = ConvertTo-AgentRunRow -SessionId 's1' -Run ([pscustomobject]@{ id = 'r1'; status = 'succeeded'; completedDateTime = '2026-12-09T12:19:57Z'; agent = [pscustomobject]@{ displayName = 'Global.Microsoft.Defender.TriageAgent' } })
+        $run.AgentName | Should -Be 'Triage Agent'
+        (@(Get-OutcomeRows -Runs @($run) -Card $null)[0]).Outcome | Should -Be 'Alerts triaged'
+    }
+}
+
+Describe 'Tool calls behind a row' {
+    It 'asks for the calls by Entra agent id and tool, and by name only when there is no id' {
+        $p = Get-ToolCallParameters -Row ([pscustomobject]@{ AgentName = 'Triage Agent'; Tool = 'report_intent'; EntraAgentID = 'abc' }) -Window '30d'
+        $p.entraAgentId | Should -Be 'abc'; $p.toolName | Should -Be 'report_intent'; $p.agentName | Should -Be ''; $p.window | Should -Be '30d'
+        (Get-ToolCallParameters -Row ([pscustomobject]@{ AgentName = 'Recon Agent'; Tool = 'x'; EntraAgentID = '' }) -Window '7d').agentName | Should -Be 'Recon Agent'
+    }
+    It 'opens the session from the Sessions list, or one built from the call' {
+        $script:SessionRows = @([pscustomobject]@{ SessionId = 's1'; Started = 't'; Minutes = 5; StartedBy = 'a'; Agents = 'Triage Agent' })
+        (Get-CallSessionRow ([pscustomobject]@{ SessionId = 's1'; Started = 'x'; AgentName = 'Triage Agent' })).Minutes | Should -Be 5
+        $built = Get-CallSessionRow ([pscustomobject]@{ SessionId = 's2'; Started = 'x'; AgentName = 'Triage Agent' })
+        $built.SessionId | Should -Be 's2'; $built.Agents | Should -Be 'Triage Agent'
+        $script:SessionRows = @()
+    }
+    It 'has a query with the parameters the window sets, one row per call with its session' {
+        $text = Get-QueryText 'perception-agent-tool-call-list'
+        foreach ($name in 'window', 'agentName', 'entraAgentId', 'toolName') { $text | Should -Match "(?m)^let $name = " }
+        $text | Should -Match 'SessionId = tostring\(d\.SessionIdentity\)'
+        $text | Should -Not -Match 'summarize .* by AgentName'
+    }
+    It 'has the window and the Calls button in the console layout' {
+        { [xml]$script:CallsXaml.Replace('STYLES', '') } | Should -Not -Throw
+        $script:MainXaml | Should -Match 'x:Name="ActivityCalls"'
+    }
+}
+
+Describe 'Moving between tenants' {
+    BeforeEach {
+        $script:RealSavedPath = $script:SavedSignInPath
+        $script:SavedSignInPath = Join-Path $TestDrive 'mg.authrecord.json'
+        Get-ChildItem $TestDrive -Filter 'mg.authrecord*' | Remove-Item
+        $script:TenantA = '11111111-1111-1111-1111-111111111111'; $script:TenantB = '22222222-2222-2222-2222-222222222222'
+    }
+    AfterEach { $script:SavedSignInPath = $script:RealSavedPath }
+    It 'keeps the saved sign-in of another tenant aside and puts back the one kept for the tenant asked for' {
+        Set-Content $script:SavedSignInPath (@{ tenantId = $script:TenantA } | ConvertTo-Json)
+        Set-Content (Join-Path $TestDrive "mg.authrecord.$script:TenantB.json") (@{ tenantId = $script:TenantB } | ConvertTo-Json)
+        Select-SavedSignInForTenant $script:TenantB
+        (Get-Content $script:SavedSignInPath -Raw | ConvertFrom-Json).tenantId | Should -Be $script:TenantB
+        Join-Path $TestDrive "mg.authrecord.$script:TenantA.json" | Should -Exist
+    }
+    It 'leaves no saved sign-in when none was kept for the tenant asked for' {
+        Set-Content $script:SavedSignInPath (@{ tenantId = $script:TenantA } | ConvertTo-Json)
+        Select-SavedSignInForTenant $script:TenantB
+        $script:SavedSignInPath | Should -Not -Exist
+    }
+    It 'leaves the saved sign-in alone for the same tenant, or when the tenant cannot be resolved' {
+        Set-Content $script:SavedSignInPath (@{ tenantId = $script:TenantA } | ConvertTo-Json)
+        Select-SavedSignInForTenant $script:TenantA.ToUpperInvariant()
+        Mock Invoke-RestMethod { throw 'offline' }
+        Select-SavedSignInForTenant 'contoso.onmicrosoft.com'
+        (Get-Content $script:SavedSignInPath -Raw | ConvertFrom-Json).tenantId | Should -Be $script:TenantA
+    }
+    It 'resolves a domain to its tenant id from the sign-in metadata' {
+        Mock Invoke-RestMethod { [pscustomobject]@{ issuer = "https://login.microsoftonline.com/$script:TenantB/v2.0" } }
+        Resolve-TenantGuid 'contoso.onmicrosoft.com' | Should -Be $script:TenantB
+        Resolve-TenantGuid 'bad/name' | Should -Be ''
+    }
+}
+
+Describe 'Tenant differences' {
+    It 'turns internal agent names into the names people know' {
+        Get-AgentDisplayName 'Global.Microsoft.Defender.MainAgent' | Should -Be 'Main Agent'
+        Get-AgentDisplayName 'Global.Microsoft.Defender.ThreatIntelligenceAgent' | Should -Be 'Threat Intelligence Agent'
+        Get-AgentDisplayName 'Global.Microsoft.Defender.WebAppRedAgent' | Should -Be 'Web App Pen Test Agent'
+        Get-AgentDisplayName 'Recon Agent' | Should -Be 'Recon Agent'
+        Get-AgentDisplayName '' | Should -Be ''
+    }
+    It 'reads the sessions period in windows of at most seven days' {
+        $w = @(Get-PerceptionSessionWindow -Start ([datetime]'2026-11-09T12:00:00Z') -End ([datetime]'2026-12-09T12:00:00Z'))
+        $w.Count | Should -Be 5
+        $w[0].Start | Should -Be ([datetime]'2026-11-09T12:00:00Z').ToUniversalTime()
+        $w[-1].End | Should -Be ([datetime]'2026-12-09T12:00:00Z').ToUniversalTime()
+        @($w | Where-Object { ($_.End - $_.Start).TotalDays -gt 7 }).Count | Should -Be 0
+    }
+    It 'lists sessions by creation date, once each' {
+        Mock Get-GraphAll { [pscustomobject]@{ id = 'a' }; [pscustomobject]@{ id = 'b' } }
+        $s = @(Get-PerceptionSessionList -Start ([datetime]'2026-11-25T00:00:00Z') -End ([datetime]'2026-12-09T00:00:00Z'))
+        $s.id | Should -Be @('a', 'b')
+        Should -Invoke Get-GraphAll -Times 2 -Exactly
+        Should -Invoke Get-GraphAll -Times 1 -Exactly -ParameterFilter { $Uri -match 'filter=createdDateTime%20ge%202026-11-25T00%3A00%3A00Z%20and%20createdDateTime%20le%202026-12-02T00%3A00%3A00Z' }
+    }
+    It 'reads a coverage count after the type property Graph puts first' {
+        Mock Invoke-HuntingQuery { [pscustomobject][ordered]@{ 'Count@odata.type' = '#Int64'; Count = 4675 } }
+        Mock Get-ScopeSkipReason { 'not consented' }
+        $row = @(Get-CoverageProbeRows) | Where-Object Check -EQ 'Entra sign-ins (EntraIdSignInEvents)'
+        $row.Detail | Should -Be '4,675 sign-ins in the last day'
+    }
+    It 'finds agent users from their sign-ins when IdentityInfo does not list them yet' {
+        foreach ($name in @(Get-ChildItem $script:QueryDir -Filter '*.kql').BaseName) {
+            $text = Get-QueryText $name
+            if ($text -match 'AccountUpn startswith "SecurityCopilotAgentUser-"' -and $text -match '\bIdentityInfo\b') { $text | Should -Match 'EntraIdSignInEvents \| where Timestamp > ago\(30d\) and AccountUpn startswith "SecurityCopilotAgentUser-"' }
+        }
+    }
+    It 'gives every query that reads the agent registry the internal-name mapping' {
+        foreach ($name in @(Get-ChildItem $script:QueryDir -Filter '*.kql').BaseName) {
+            $text = Get-QueryText $name
+            if ($text -match '\bAgentsInfo\b') {
+                $text | Should -Match 'let AgentRegistry = AgentsInfo'
+                ([regex]::Matches($text, '\bAgentsInfo\b')).Count | Should -Be 1
+            }
+        }
+    }
 }
 
 Describe 'Consent' {
@@ -450,7 +559,7 @@ Describe 'Phase 4 pages' {
     It 'backs every Activity and Changes view with a bundled query' {
         foreach ($v in Get-QueryViews) { Join-Path $script:QueryDir "$($v.Query).kql" | Should -Exist }
         @(Get-QueryViews 'Activity').Count | Should -Be 12
-        @(Get-QueryViews 'Changes').Count | Should -Be 5
+        @(Get-QueryViews 'Changes').Count | Should -Be 6
     }
     It 'passes the agent only to queries that take one, and caps the period' {
         $calls = @(Get-QueryViews 'Activity' | Where-Object Query -eq 'perception-agent-tool-calls')[0]

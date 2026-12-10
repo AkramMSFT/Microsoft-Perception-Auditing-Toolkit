@@ -1,8 +1,10 @@
 // Every tool call by a Project Perception agent from the Agent 365 observability records: calls, failures, duration and tool type, per agent and tool
 // Covers all tools, including each agent's own MCP tools and sandbox tools, which the SentinelAIToolRun records of the agent user do not; the records carry no tool arguments
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 30d;
 let agentName = "";
-let registry = AgentsInfo
+let registry = AgentRegistry
 | where Timestamp > ago(30d) and isnotempty(EntraAgentID)
 | summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID);
 CloudAppEvents

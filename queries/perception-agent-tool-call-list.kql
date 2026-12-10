@@ -1,0 +1,26 @@
+// Each tool call by a Project Perception agent from the Agent 365 observability records, one row per call, with its session
+// The calls behind one row of perception-agent-tool-spans.kql: set agentName or entraAgentId, and toolName; the records carry no tool arguments, which only the session transcript holds
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
+let window = 30d;
+let agentName = "";
+let entraAgentId = "";
+let toolName = "";
+let registry = AgentRegistry
+| where Timestamp > ago(30d) and isnotempty(EntraAgentID)
+| summarize arg_max(Timestamp, Name) by EntraAgentID = tostring(EntraAgentID);
+CloudAppEvents
+| where Timestamp > ago(window) and ActionType == "ExecuteToolBySDK"
+| extend d = RawEventData
+| where tostring(d.ChannelName) == "PerceptionPlatform" or tostring(d.AgentName) startswith "Global.Microsoft.Defender."
+| extend EntraAgentID = tostring(d.AgentId), InternalName = tostring(d.AgentName), Tool = tostring(d.ToolName)
+| where isempty(toolName) or Tool == toolName
+| where isempty(entraAgentId) or EntraAgentID == entraAgentId
+| join kind=leftouter registry on EntraAgentID
+| extend AgentName = coalesce(Name, replace_regex(replace_regex(InternalName, @"^Global\.Microsoft\.Defender\.", ""), @"([a-z])([A-Z])", @"\1 \2"))
+| where isempty(agentName) or AgentName == agentName
+| extend Started = todatetime(d.CreationTime), Ended = todatetime(d.CompletionTime)
+| project Started = coalesce(Started, Timestamp), AgentName, Tool, ToolType = tostring(d.ToolType), SessionId = tostring(d.SessionIdentity),
+          DurationMs = datetime_diff("millisecond", Ended, Started), Error = coalesce(tostring(d.ErrorMessage), tostring(d.ErrorCode)),
+          ServerAddress = tostring(d.ServerAddress), Platform = tostring(d.AgentPlatform), InternalName, EntraAgentID, RecordId = ReportId
+| order by Started desc

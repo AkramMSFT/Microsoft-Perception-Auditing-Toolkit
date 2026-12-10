@@ -1,9 +1,11 @@
 // Conditional Access policy changes with the actor behind each one, flagging changes made by an agent: the Identity Risk Reduction Agent recommends Conditional Access policies, and Perception creates or enables them after a user approves
 // Needs the AuditLogs table (Microsoft Entra audit logs) in the connected workspace. Lists only changes made by an agent; set agentsOnly to false for every change with its actor. ByAgent is true when the actor's agentType is not notAgentic, or the actor is a Perception agent identity or agent user
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 30d;
 let agentsOnly = true;
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let agentApps = AgentsInfo
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let agentApps = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))

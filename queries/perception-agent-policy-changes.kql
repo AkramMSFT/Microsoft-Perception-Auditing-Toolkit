@@ -1,17 +1,19 @@
 // Directory, Conditional Access, Global Secure Access, PIM, and Intune changes made by Project Perception agents: the agent-security playbooks deploy Conditional Access in report-only mode, Global Secure Access and Execution Container policies, and the Risk Reduction Agent runs approved Intune patching, all after a person approves in the session
 // Needs the AuditLogs (Microsoft Entra audit logs) and IntuneAuditLogs tables in the connected workspace; a missing table is skipped. Set perceptionOnly to false to include changes by any agent identity (agentType other than notAgentic)
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 30d;
 let perceptionOnly = true;
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent", "Risk Reduction Agent"]);
-let agentApps = AgentsInfo
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent", "Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let agentApps = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
 | where isnotempty(EntraAgentID)
 | summarize arg_max(Timestamp, Name) by ActorId = tostring(EntraAgentID)
 | project ActorId, AppAgent = Name;
-let agentUsers = IdentityInfo
-| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"),
+    (EntraIdSignInEvents | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-" | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId, AccountUpn | extend Timestamp = datetime(2000-01-01))
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId
 | extend UserAgent = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
 | where UserAgent in (perceptionAgentNames)

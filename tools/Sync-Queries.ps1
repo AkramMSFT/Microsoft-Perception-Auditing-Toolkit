@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-  Keeps the bundled queries identical to the Perception queries of the Agent365-Hunting library.
+  Keeps the bundled queries identical to the Perception queries of the AI-Agent-Security-Hunting library.
 
 .DESCRIPTION
-  The console runs the .kql files in ./queries. They are a copy of queries/10-perception in Agent365-Hunting, which the
+  The console runs the .kql files in ./queries. They are a copy of queries/10-perception in AI-Agent-Security-Hunting, which the
   Perception auditing guide documents. -Check reports every file that differs, is missing, or exists only here, and exits
   with 1 when there is any. Without -Check the library's files are copied over the bundled ones, and bundled files the
   library no longer has are removed.
 
 .EXAMPLE
-  ./tools/Sync-Queries.ps1 -Library ../Agent365-Hunting -Check
+  ./tools/Sync-Queries.ps1 -Library ../AI-Agent-Security-Hunting -Check
 
 .EXAMPLE
-  ./tools/Sync-Queries.ps1 -Library ../Agent365-Hunting
+  ./tools/Sync-Queries.ps1 -Library ../AI-Agent-Security-Hunting
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(

@@ -1,8 +1,11 @@
 // Project Perception agents: registry record, active risk indicators, Entra agent identity and blueprint, the agent user that acts for each agent, its activity in the window, and the tool calls of its agent identity from the Agent 365 observability records
-// Agent users carry no reference to their agent identity, so they are matched on display name "<agent> (Security Copilot)"; agent users whose display name is still the UPN are left out, because they cannot be tied to an agent (such users usually belong to other Security Copilot agents, not Perception agents)
+// Agent users carry no reference to their agent identity, so they are matched on display name ("<agent> (Security Copilot)", or "<Agent>" without the suffix for newer agents); when two registry entries share a name, the user without the suffix goes to the Microsoft Perception entry. Agent users whose display name is still the UPN are left out, because they cannot be tied to an agent (such users usually belong to other Security Copilot agents, not Perception agents)
+// Agent users come from IdentityInfo and, until IdentityInfo lists them (it can take a day after an agent is set up), from their sign-ins
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 30d;
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let registry = AgentsInfo
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let registry = AgentRegistry
 | where Timestamp > ago(30d)
 | summarize arg_max(Timestamp, *) by AgentId
 | where Platform == "Microsoft Perception" or (Platform == "Microsoft Security Copilot" and Name in (perceptionAgentNames))
@@ -13,11 +16,12 @@ let registryRisks = registry
 | extend r = Indicator[1]
 | where tobool(r['isActive'])
 | summarize ActiveRiskIndicators = make_set(strcat(tostring(r['severity']), ": ", tostring(r['title']))) by RegistryAgentId;
-let agentUsers = IdentityInfo
-| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"),
+    (EntraIdSignInEvents | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-" | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId, AccountUpn | extend Timestamp = datetime(2000-01-01))
 | summarize arg_max(Timestamp, AccountDisplayName, AccountUpn, IsAccountEnabled, CreatedDateTime, GroupMembership) by AccountObjectId
-| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
-| project AgentName, AgentUserId = AccountObjectId, AgentUserUpn = AccountUpn, AgentUserEnabled = IsAccountEnabled, AgentUserCreated = CreatedDateTime, AgentUserGroups = GroupMembership;
+| extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent")),
+         NewStyleUser = AccountDisplayName !endswith "(Security Copilot)"
+| project AgentName, AgentUserId = AccountObjectId, AgentUserUpn = AccountUpn, AgentUserEnabled = IsAccountEnabled, AgentUserCreated = CreatedDateTime, AgentUserGroups = GroupMembership, NewStyleUser;
 let activity = CloudAppEvents
 | where Timestamp > ago(window) and tostring(RawEventData.UserId) startswith "SecurityCopilotAgentUser-"
 | summarize Events = count(), ToolCalls = countif(ActionType == "SentinelAIToolRunCompleted"), ModelCalls = countif(ActionType == "CopilotInteraction"),
@@ -32,7 +36,10 @@ let matched = registry
 | join kind=leftouter registryRisks on RegistryAgentId
 | project-away RegistryAgentId1
 | join kind=leftouter (agentUsers | where isnotempty(AgentName)) on AgentName
-| project-away AgentName1;
+| project-away AgentName1
+| extend MatchScore = iff(isempty(AgentUserId) or (Platform == "Microsoft Perception") == NewStyleUser, 0, 1)
+| summarize arg_min(MatchScore, *) by RegistryAgentId
+| project-away MatchScore, NewStyleUser;
 let unregistered = agentUsers
 | where AgentName in (perceptionAgentNames)
 | join kind=leftanti registry on AgentName

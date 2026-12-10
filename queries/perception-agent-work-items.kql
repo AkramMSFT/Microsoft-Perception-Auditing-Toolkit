@@ -1,16 +1,18 @@
 // What each Project Perception agent worked on: the incidents, alerts, threat intelligence articles and profiles, devices, files, IP addresses, users, groups, service principals, applications, roles, indicators, and emails it read or named, how each was seen, with the tools used and failures
 // Sources: Microsoft Graph requests (GraphAPIAuditEvents), Defender data tool inputs (SentinelAIToolRunCompleted), alert ids named in the agent's hunting queries (matched to AlertInfo), and email previews (AdminMailAccess). The agent's own tools carry no arguments, so work done only through them, such as the Web App agents' targets, is not listed here
+let AgentRegistry = AgentsInfo
+| extend Name = iff(Name startswith "Global.Microsoft.Defender.", case(Name endswith ".InvestigationAgent", "Attack Investigation Agent", Name endswith ".WebAppRedAgent", "Web App Pen Test Agent", Name endswith ".DefenderActionAgent", "Web App Risk Reduction Agent", replace_regex(substring(Name, 26), @"([a-z])([A-Z])", @"\1 \2")), Name);
 let window = 7d;
 let agentName = "";
-let perceptionAgentNames = dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]);
-let agentUsers = IdentityInfo
-| where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"
+let perceptionAgentNames = set_union(dynamic(["Main Agent", "AI Risk Investigation Agent", "Attack Investigation Agent", "Detection Authoring Agent", "Posture Prioritization Agent", "Recon Agent", "Threat Intelligence Agent", "Triage Agent", "Web App Pen Test Agent", "Web App Risk Reduction Agent", "Identity Risk Reduction Agent"]), toscalar(AgentRegistry | where Timestamp > ago(30d) and Platform == "Microsoft Perception" | summarize make_set(Name)));
+let agentUsers = union (IdentityInfo | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-"),
+    (EntraIdSignInEvents | where Timestamp > ago(30d) and AccountUpn startswith "SecurityCopilotAgentUser-" | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId, AccountUpn | extend Timestamp = datetime(2000-01-01))
 | summarize arg_max(Timestamp, AccountDisplayName) by AccountObjectId = tostring(AccountObjectId)
 | extend AgentName = iff(AccountDisplayName startswith "SecurityCopilotAgentUser-", "Unresolved agent user", replace_regex(trim_end(@"\s*\(Security Copilot\)", AccountDisplayName), @"([a-z])Agent$", @"\1 Agent"))
 | where AgentName in (perceptionAgentNames)
 | where isempty(agentName) or AgentName == agentName
 | project AccountObjectId, AgentName;
-let agentApps = AgentsInfo
+let agentApps = AgentRegistry
 | where Timestamp > ago(30d) and isnotempty(EntraAgentID)
 | summarize arg_max(Timestamp, Name) by ApplicationId = tostring(EntraAgentID)
 | where Name in (perceptionAgentNames) and (isempty(agentName) or Name == agentName)
